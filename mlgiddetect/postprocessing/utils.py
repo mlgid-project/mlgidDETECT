@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from torchvision.ops import nms
 
@@ -65,3 +66,60 @@ def filter_boxes(config, img_container):
 
     return img_container
 
+
+
+def merge_window_boxes(boxes, scores, labels, win_ids, ring_label=1, x_iou=0.5, y_tol=3.0, seam_y=None):
+    """Join detections of the same object that were found in different 90 degree windows.
+
+    A ring seen in several windows is one box per window (e.g. 0-90 and 45-135 degrees); they are merged
+    into one box covering the whole arc (union in y, score-weighted mean in x, max score). Boxes are only
+    merged if they come from different windows, have the same class, nearly the same radial extent
+    (x-IoU >= x_iou) and touch/overlap in angle (gap <= y_tol rows).
+
+    seam_y (mirror mode): additionally merge boxes of any class that end at the seam between the two
+    windows (the model only ever saw such peaks cut at the image edge).
+    """
+    n = len(boxes)
+    if n < 2 or labels is None:
+        return boxes, scores, labels
+    b = boxes.numpy().astype(np.float64)
+    s = scores.numpy().astype(np.float64)
+    lab = labels.numpy()
+    wid = np.asarray(win_ids)
+
+    parent = list(range(n))
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if wid[i] == wid[j] or lab[i] != lab[j]:
+                continue
+            ix = min(b[i, 2], b[j, 2]) - max(b[i, 0], b[j, 0])
+            ux = max(b[i, 2], b[j, 2]) - min(b[i, 0], b[j, 0])
+            if ix <= 0 or ix / ux < x_iou:
+                continue
+            gap = max(b[i, 1], b[j, 1]) - min(b[i, 3], b[j, 3])
+            if gap > y_tol:
+                continue
+            touches_seam = (seam_y is not None and
+                            min(abs(b[i, 3] - seam_y), abs(b[i, 1] - seam_y)) <= y_tol and
+                            min(abs(b[j, 3] - seam_y), abs(b[j, 1] - seam_y)) <= y_tol)
+            if lab[i] == ring_label or touches_seam:
+                parent[find(i)] = find(j)
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    out_b, out_s, out_l = [], [], []
+    for idx in groups.values():
+        idx = np.array(idx)
+        w = s[idx] / s[idx].sum()
+        out_b.append([(b[idx, 0] * w).sum(), b[idx, 1].min(), (b[idx, 2] * w).sum(), b[idx, 3].max()])
+        out_s.append(s[idx].max())
+        out_l.append(lab[idx[0]])
+    return (torch.tensor(out_b, dtype=boxes.dtype), torch.tensor(out_s, dtype=scores.dtype),
+            torch.tensor(out_l, dtype=labels.dtype))

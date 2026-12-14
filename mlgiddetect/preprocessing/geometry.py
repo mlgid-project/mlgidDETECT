@@ -10,6 +10,7 @@ except ImportError:
 
 from mlgiddetect.configuration import Config
 from mlgiddetect.utils import cv_cuda_gpumat_from_cp_array
+from mlgiddetect.geometry import PolarGeometry
 from . import flip_img_horizontal
 
 DEFAULT_CLAHE_LIMIT: float = 2000.
@@ -20,7 +21,11 @@ DEFAULT_BEAM_CENTER: Tuple[float, float] = (0, 0)
 DEFAULT_ALGORITHM: int = cv2.INTER_CUBIC
 
 def _set_q_max(config: Config):
-    config.GEO_QMAX = np.sqrt(((config.GEO_RECIPROCAL_SHAPE[0] / config.GEO_PIXELPERANGSTROEM) ** 2) + ((config.GEO_RECIPROCAL_SHAPE[1] / config.GEO_PIXELPERANGSTROEM) ** 2))
+    if config.PREPROCESSING_QUAZIPOLAR:
+        #legacy: the quazipolar inverse assumes the image starts at q = 0
+        config.GEO_QMAX = np.sqrt(((config.GEO_RECIPROCAL_SHAPE[0] / config.GEO_PIXELPERANGSTROEM) ** 2) + ((config.GEO_RECIPROCAL_SHAPE[1] / config.GEO_PIXELPERANGSTROEM) ** 2))
+    else:
+        config.GEO_QMAX = PolarGeometry.from_config(config).q_max
 
 def get_q_max(config: Config):
     _set_q_max(config)
@@ -67,43 +72,20 @@ def _get_quazipolar_grid(config, beam_center: Tuple[float, float] = DEFAULT_BEAM
     return polar_yy, polar_zz
 
 
-def _get_polar_grid(config,
-        img_shape: Tuple[int, int],
-        polar_shape: Tuple[int, int],
-        beam_center: Tuple[float, float],
-):
+def _get_polar_grid(config, geometry: PolarGeometry):
+    """Sampling maps (x, z) in reciprocal-image pixels for the fixed polar canvas of ``geometry``.
+
+    The grid is centred on the true origin q = (0, 0) (possibly outside the image) and covers
+    phi = 0 ... 90 (or 180) degrees and r = 0 ... q_max, independent of the data. Pixels outside the
+    image are sampled as 0 by cv2.remap.
+    """
+    polar_xx, polar_zz = geometry.polar_grid()
 
     if config.PREPROCESSING_CUDA:
-        xp = cp
-    else:
-        xp = np
+        polar_xx = cv_cuda_gpumat_from_cp_array(cp.asarray(polar_xx, dtype=cp.float32))
+        polar_zz = cv_cuda_gpumat_from_cp_array(cp.asarray(polar_zz, dtype=cp.float32))
 
-    y0, z0 = beam_center
-
-    y = (xp.arange(img_shape[1]) - y0)
-    z = (xp.arange(img_shape[0]) - z0)
-
-    yy, zz = xp.meshgrid(y, z)
-    rr = xp.sqrt(yy ** 2 + zz ** 2)
-    phi = xp.arctan2(zz, yy)
-    r_range = (rr.min(), rr.max())
-    phi_range = phi.min(), phi.max()
-
-    phi = xp.linspace(*phi_range, polar_shape[0])
-    r = xp.linspace(*r_range, polar_shape[1])
-
-    r_matrix = r[xp.newaxis, :].repeat(polar_shape[0], axis=0)
-    p_matrix = phi[:, xp.newaxis].repeat(polar_shape[1], axis=1)
-
-    polar_yy = r_matrix * xp.cos(p_matrix) + y0
-    polar_zz = r_matrix * xp.sin(p_matrix) + z0
-
-    if config.PREPROCESSING_CUDA:
-        polar_yy = cv_cuda_gpumat_from_cp_array(polar_yy)
-        polar_zz = cv_cuda_gpumat_from_cp_array(polar_zz)
-
-
-    return polar_yy, polar_zz
+    return polar_xx, polar_zz
 
 
 def _calc_polar_img(config, img: np.ndarray, yy: np.ndarray, zz: np.ndarray, algorithm: int) -> np.ndarray or None:
@@ -142,13 +124,21 @@ def calc_quazipolar_image(config, img: np.ndarray,
 
 def calc_polar_image(config,
         img: np.ndarray,
-        polar_shape: Tuple[int, int] = DEFAULT_POLAR_SHAPE,
-        beam_center: Tuple[float, float] = DEFAULT_BEAM_CENTER,
+        geometry: PolarGeometry = None,
         algorithm: int = DEFAULT_ALGORITHM,
 ) -> np.ndarray or None:
-    yy, zz = _get_polar_grid(config, img.shape, polar_shape, beam_center)
+    if geometry is None:
+        geometry = PolarGeometry.from_config(config, img_shape=_img_shape(img))
+    xx, zz = _get_polar_grid(config, geometry)
 
-    return _calc_polar_img(config, img, yy, zz, algorithm)
+    return _calc_polar_img(config, img, xx, zz, algorithm)
+
+
+def _img_shape(img):
+    if isinstance(img, cv2.cuda_GpuMat):
+        width, height = img.size()  #GpuMat.size() is (width, height)
+        return (height, width)
+    return img.shape
 
 
 def preprocess_geometry(config, raw_reciprocal_img: np.array):
@@ -158,4 +148,4 @@ def preprocess_geometry(config, raw_reciprocal_img: np.array):
     if config.PREPROCESSING_QUAZIPOLAR:
         return calc_quazipolar_image(config, raw_reciprocal_img, polar_shape=config.PREPROCESSING_POLAR_SHAPE)
     else:
-        return calc_polar_image(config, raw_reciprocal_img, polar_shape=config.PREPROCESSING_POLAR_SHAPE)
+        return calc_polar_image(config, raw_reciprocal_img, PolarGeometry.from_config(config))

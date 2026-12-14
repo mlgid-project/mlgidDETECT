@@ -1,35 +1,104 @@
 import logging
+import numpy as np
 import torch
-from mlgiddetect.postprocessing.utils import filter_boxes, onnx_to_xyxy
+from mlgiddetect.geometry import PolarGeometry, WindowedResults
+from mlgiddetect.postprocessing.utils import filter_boxes, onnx_to_xyxy, merge_window_boxes
 from mlgiddetect.postprocessing import boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy, SmallQFilter, MergeBoxesPostprocessing, StandardPostprocessing, polar_to_cartesian
 
+def _is_empty(raw_results):
+    if isinstance(raw_results, WindowedResults):
+        return any(r[0].size == 0 for r in raw_results)
+    return raw_results[0].size == 0
+
+
+def _pool_windows(config, img_container, raw_windowed):
+    """Decode the raw outputs of every window, move the boxes into the global polar-canvas
+    coordinates (``PolarGeometry``), drop boxes that sit on an internal window edge and pool the rest.
+
+    Returns (boxes, scores, labels) tensors; labels is None for faster_rcnn.
+    """
+    geometry = PolarGeometry.from_config(config)
+    windows = geometry.windows()
+    if len(windows) != len(raw_windowed):
+        raise ValueError(f'{len(raw_windowed)} window results but the geometry expects {len(windows)} windows')
+
+    boxes, scores, labels, win_ids = [], [], [], []
+    for k, (window, raw) in enumerate(zip(windows, raw_windowed)):
+        if config.MODEL_TYPE == 'dino':
+            onnx_to_xyxy(config, img_container, raw)
+            b, sc, lb = img_container.boxes.clone(), img_container.scores.clone(), img_container.pred_labels.clone()
+        else:
+            b, sc, lb = torch.tensor(raw[0]), torch.tensor(raw[1]), None
+        b_global = geometry.window_boxes_to_global(b.numpy(), window)
+        keep = torch.from_numpy(geometry.trusted(b_global, window))
+        b, sc = torch.from_numpy(b_global).to(b.dtype)[keep], sc[keep]
+        lb = lb[keep] if lb is not None else None
+        if lb is not None:
+            #NMS + score threshold inside the window first, so that low-score duplicates cannot bloat merged boxes
+            img_container.boxes, img_container.scores, img_container.pred_labels = b, sc, lb
+            filter_boxes(config, img_container)
+            b, sc, lb = img_container.boxes, img_container.scores, img_container.pred_labels
+        boxes.append(b)
+        scores.append(sc)
+        win_ids += [k] * len(b)
+        if lb is not None:
+            labels.append(lb)
+
+    boxes, scores = torch.cat(boxes), torch.cat(scores)
+    labels = torch.cat(labels) if labels else None
+    if labels is not None and getattr(config, 'POSTPROCESSING_CLASSAWARE_NMS', False):
+        #rings (class 1) are one arc over all windows; in mirror mode peaks cut at the seam are joined as well
+        seam_y = geometry.window_rows if geometry.window_mode == 'mirror' else None
+        boxes, scores, labels = merge_window_boxes(boxes, scores, labels, win_ids, seam_y=seam_y)
+    return boxes, scores, labels
+
+
+def _polar_boxes_to_xy(config, img_container):
+    reciprocal_boxes_q = boxes_polar_to_reciprocal(config, img_container.boxes)
+    img_container = boxes_reciprocal_q_to_xy(config, img_container, reciprocal_boxes_q)
+    return polar_to_cartesian(img_container)
+
+
+def _frcnn_postprocessing(boxes, scores):
+    postprocessing = (
+            SmallQFilter(50) +
+            MergeBoxesPostprocessing(min_score=0.01) +
+            StandardPostprocessing(nms_level=0.01, score_level=0.01)
+    )
+    return postprocessing(boxes, scores)
+
+
 def standard_postprocessing(img_container, raw_results):
-    if raw_results[0].size == 0:
+    if _is_empty(raw_results):
         logging.error('No peaks found in image %s. Maybe try another contrast correction.', img_container.nr)
         return img_container
 
     config = img_container.config
+    windowed = isinstance(raw_results, WindowedResults)
+    if windowed:
+        #image spans more than 90 degrees: one result per window -> pooled boxes in global coordinates
+        img_container.boxes, img_container.scores, labels = _pool_windows(config, img_container, raw_results)
+        if labels is not None:
+            img_container.pred_labels = labels
+
     if config.MODEL_TYPE == 'dino':
-        img_container = onnx_to_xyxy(config, img_container, raw_results)
+        if not windowed:
+            img_container = onnx_to_xyxy(config, img_container, raw_results)
         img_container = filter_boxes(config, img_container)
 
     if config.MODEL_TYPE == 'faster_rcnn':
-        postprocessing = (
-                SmallQFilter(50) +
-                MergeBoxesPostprocessing(min_score=0.01) +
-                StandardPostprocessing(nms_level=0.01, score_level=0.01)
-        )
-        img_container.boxes, img_container.scores = postprocessing(torch.tensor(raw_results[0]), torch.tensor(raw_results[1]))
+        if not windowed:
+            img_container.boxes, img_container.scores = torch.tensor(raw_results[0]), torch.tensor(raw_results[1])
+        img_container.boxes, img_container.scores = _frcnn_postprocessing(img_container.boxes, img_container.scores)
         img_container.is_ring = [0] * len(img_container.boxes)
-    reciprocal_boxes_q = boxes_polar_to_reciprocal(config, img_container.boxes)
-    img_container = boxes_reciprocal_q_to_xy(config, img_container, reciprocal_boxes_q)
-    img_container = polar_to_cartesian(img_container)
-
-    return img_container
+    return _polar_boxes_to_xy(config, img_container)
 
 
 def _ensemble_topk(config, img_container, raw_results):
-    """dino onnx_to_xyxy (top-k cxcywh->xyxy) for one model; return its detection pool."""
+    """dino onnx_to_xyxy (top-k cxcywh->xyxy) for one model; return its detection pool
+    (over all windows, in global coordinates, for an image that was run in several windows)."""
+    if isinstance(raw_results, WindowedResults):
+        return _pool_windows(config, img_container, raw_results)
     onnx_to_xyxy(config, img_container, raw_results)
     return (img_container.boxes.clone(), img_container.scores.clone(),
             img_container.pred_labels.clone())
@@ -42,7 +111,7 @@ def ensemble_postprocessing(img_container, raw_results_list):
     the union, then the standard q-space coordinate transforms. The two models (ssl1 + baseline)
     are complementary, so pooling at full confidence (NMS) beats agreement-weighted fusion (WBF).
     """
-    if any(r[0].size == 0 for r in raw_results_list):
+    if any(_is_empty(r) for r in raw_results_list):
         logging.error('No peaks found in image %s.', img_container.nr)
         return img_container
     config = img_container.config
@@ -57,7 +126,4 @@ def ensemble_postprocessing(img_container, raw_results_list):
     img_container.pred_labels = torch.cat(labels)
 
     img_container = filter_boxes(config, img_container)          # class-aware NMS over the pool
-    reciprocal_boxes_q = boxes_polar_to_reciprocal(config, img_container.boxes)
-    img_container = boxes_reciprocal_q_to_xy(config, img_container, reciprocal_boxes_q)
-    img_container = polar_to_cartesian(img_container)
-    return img_container
+    return _polar_boxes_to_xy(config, img_container)

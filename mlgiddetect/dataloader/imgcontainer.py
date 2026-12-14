@@ -50,6 +50,9 @@ class ImageContainer:
     polar_img_shape: tuple = DEFAULT_POLAR_SHAPE
     q_z: float = None
     q_xy: float = None
+    #full q axes (first/last value give the image's q range; may start above 0 or be negative for q_xy)
+    q_xy_axis = None
+    q_z_axis = None
     beam_center_x = None
     beam_center_y = None
     h5_group = None
@@ -69,12 +72,22 @@ class ImageContainer:
         if self.config is not None:
             self.polar_img_shape: tuple = self.config.PREPROCESSING_POLAR_SHAPE
 
-    def from_pygid(self, config, raw_reciprocal_img, q_z, q_xy, i):
+    def from_pygid(self, config, raw_reciprocal_img, q_z, q_xy, i, q_z_axis=None, q_xy_axis=None):
+        """q_z / q_xy are the last values of the axes. Pass the full axes (q_z_axis / q_xy_axis) if the
+        image does not start at q = 0, e.g. negative q_xy (0-180 degrees) or a beam outside the image.
+        Without axes the image is assumed to span q = 0 ... q_z (rows) and 0 ... q_xy (columns)."""
         self.config = config
         self.raw_reciprocal = raw_reciprocal_img
         self.q_z = q_z
         self.q_xy = q_xy
         self.nr = i
+        if q_xy_axis is not None and q_z_axis is not None:
+            self.q_xy_axis, self.q_z_axis = q_xy_axis, q_z_axis
+            config.GEO_QXY_RANGE = (float(q_xy_axis[0]), float(q_xy_axis[-1]))
+            config.GEO_QZ_RANGE = (float(q_z_axis[0]), float(q_z_axis[-1]))
+        else:
+            config.GEO_QXY_RANGE = (0., float(q_xy))
+            config.GEO_QZ_RANGE = (0., float(q_z))
         self.config.GEO_RECIPROCAL_SHAPE = list(raw_reciprocal_img.shape)
         self.config.GEO_PIXELPERANGSTROEM = config.GEO_RECIPROCAL_SHAPE[0] / q_z
         return self

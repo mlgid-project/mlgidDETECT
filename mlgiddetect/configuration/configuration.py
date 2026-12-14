@@ -38,6 +38,12 @@ class Config:
         self.GEO_PIXELPERANGSTROEM = 500
         #Pixel dimensions [q_z, q_xy] of the reciprocal-space image; overwritten with the real array shape on load.
         self.GEO_RECIPROCAL_SHAPE = [1501,1501]
+        #[min, max] of the q_xy axis (columns) and the q_z axis (rows) of the reciprocal-space image in Å⁻¹.
+        #None = legacy assumption: the first pixel is q = 0 and the pixel size is 1/GEO_PIXELPERANGSTROEM.
+        #Set e.g. GEO_QXY_RANGE: [-3.5, 3.5] for an image with negative q_xy (angles 0-180) or
+        #GEO_QXY_RANGE: [0.5, 3.5] / GEO_QZ_RANGE: [0.3, 3.5] if the beam (q = 0) is outside the image.
+        self.GEO_QXY_RANGE = None
+        self.GEO_QZ_RANGE = None
         #Maximum q value (image-corner diagonal, sqrt(q_z² + q_xy²)) used to convert polar detections back to q; None means it is derived at runtime.
         self.GEO_QMAX = None
         #use CUDA for preprocessing if available
@@ -48,6 +54,10 @@ class Config:
         self.PREPROCESSING_FLIPHORIZONTAL = False
         #use to perform polar conversion 
         self.PREPROCESSING_POLAR_CONVERSION = True
+        #images spanning more than 90 degrees are run in 90 degree windows: 'sliding' (50% overlap) or 'mirror'
+        self.PREPROCESSING_WINDOW_MODE = 'sliding'
+        #boxes closer than this many degrees to an internal window edge are dropped (seen centred in the neighbour window)
+        self.PREPROCESSING_WINDOW_MARGIN_DEG = 6.0
         #model input size
         self.PREPROCESSING_POLAR_SHAPE = [512,1024]
         #perform clipping of pixel values for preprocessing
@@ -93,6 +103,8 @@ class Config:
 
         # Set attributes dynamically
         for section, settings in config.items():
+            if not settings:  #section without active entries (e.g. only commented-out examples)
+                continue
             for key, value in settings.items():
                 setattr(self, f"{section}_{key}", value)
 

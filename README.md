@@ -52,6 +52,35 @@ Set ```PREPROCESSING CUDA: True``` in the config file
 
 ```python main.py --config_file=./faster_rcnn.yaml```
 
+### Images that are not a full first quadrant
+
+By default an image is assumed to start at q = 0 (beam in the lower-left corner, angles 0–90°). Two other
+cases work **with the existing models, without retraining**; tell mlgidDETECT the q range of the image
+(`[min, max]` in Å⁻¹; rows are q_z, columns are q_xy):
+
+```yaml
+GEO:
+  QXY_RANGE: [-3.5, 3.5]   # a) negative q_xy -> angles 0-180°
+  QZ_RANGE: [0.0, 3.5]
+```
+```yaml
+GEO:
+  QXY_RANGE: [0.5, 3.5]    # b) beam (q = 0) is not in the image -> only part of the 0-90° wedge
+  QZ_RANGE: [0.3, 3.5]
+```
+
+For pyGID datasets the q axes are read from `data/q_xy` / `data/q_z` automatically. When using the Python API
+pass the axes to `ImageContainer.from_pygid(config, img, q_z[-1], q_xy[-1], 0, q_z_axis=q_z, q_xy_axis=q_xy)`
+or set `config.GEO_QXY_RANGE` / `config.GEO_QZ_RANGE`.
+
+How it works: the models see a fixed 512×1024 polar window (90° × r = 0…q_max), so the geometry of that window
+is never changed. The polar grid is centred on the true q = 0 (possibly outside the image; missing regions are
+zero) and has a fixed angular scale. Images spanning more than 90° are cut into 90° windows
+(`PREPROCESSING.WINDOW_MODE`, default `sliding` = 50 % overlap), each window is contrast-corrected and run on its
+own, and the boxes are merged in one coordinate system (rings found in several windows are joined into one arc).
+Detected peaks then carry `angle` in 0–180° and a negative `q_xy` for peaks left of the q_z axis.
+All forward/inverse conversions live in `mlgiddetect/geometry.py` (`PolarGeometry`).
+
 ### Model selection & ensemble
 
 Models are configured in the `MODEL` section of a config file. Each model slot accepts either a

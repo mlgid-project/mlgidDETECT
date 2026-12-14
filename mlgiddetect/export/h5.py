@@ -20,10 +20,16 @@ def export_pygid_h5(config: Config, img_container):
         data_group.create_dataset('img_gid_q', data=img_container.raw_reciprocal[np.newaxis,:,:,])
         
         height, width = img_container.raw_reciprocal.shape
-        q_z_value = img_container.q_z if img_container.q_z is not None else 2.7
-        data_group.create_dataset('q_z', data=np.linspace(0, q_z_value, width))
-        q_xy_value = img_container.q_xy if img_container.q_xy is not None else 2.7
-        data_group.create_dataset('q_xy', data=np.linspace(0, q_xy_value, height))
+        if img_container.q_z_axis is not None and img_container.q_xy_axis is not None:
+            q_z_axis, q_xy_axis = img_container.q_z_axis, img_container.q_xy_axis
+        else:
+            #image starts at q = 0 unless the q ranges were set in the config (GEO_QXY_RANGE / GEO_QZ_RANGE)
+            q_z_range = config.GEO_QZ_RANGE if config.GEO_QZ_RANGE is not None else (0., img_container.q_z if img_container.q_z is not None else 2.7)
+            q_xy_range = config.GEO_QXY_RANGE if config.GEO_QXY_RANGE is not None else (0., img_container.q_xy if img_container.q_xy is not None else 2.7)
+            q_z_axis = np.linspace(*q_z_range, height)
+            q_xy_axis = np.linspace(*q_xy_range, width)
+        data_group.create_dataset('q_z', data=q_z_axis)
+        data_group.create_dataset('q_xy', data=q_xy_axis)
 
         group = f.create_group(source_path)
         results_struct = get_results_array(img_container)

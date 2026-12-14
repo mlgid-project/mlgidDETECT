@@ -20,6 +20,14 @@ PREPROCESSING:
   LOWERCLIPPINGPERCENTILE: 5.0  #lower clipping percentile for preprocessing
   POLAR_SHAPE: [512,1024]       #model input size
   POLAR_CONVERSION: True        #use to perform polar conversion 
+  WINDOW_MODE: 'sliding'        #images spanning >90 degrees are run in 90-degree windows: 'sliding' (50% overlap, default) or 'mirror'
+  WINDOW_MARGIN_DEG: 6.0        #boxes closer than this to an internal window edge are dropped (seen centred in the neighbour window)
+
+GEO:                            #q range [min, max] in 1/A of the reciprocal-space image (rows = q_z, columns = q_xy)
+  #QXY_RANGE: [-3.5, 3.5]      #negative q_xy -> angles 0-180 degrees
+  #QZ_RANGE: [0.0, 3.5]
+  #QXY_RANGE: [0.5, 3.5]       #beam (q = 0) outside the image -> only part of the 0-90 degrees
+  #QZ_RANGE: [0.3, 3.5]        #default (unset): the image starts at q = 0, as before
 
 POSTPROCESSING:
   SCORE: 0.4                    #minimum score for peaks (eval_on_dataset overrides to 0.1)

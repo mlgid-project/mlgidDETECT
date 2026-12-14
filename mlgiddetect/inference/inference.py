@@ -5,6 +5,7 @@ import numpy as np
 import onnxruntime as rt
 from mlgiddetect.utils import path_utils
 from mlgiddetect.dataloader import ImageContainer
+from mlgiddetect.geometry import WindowedResults
 
 def _cuda_driver_usable():
     """The onnxruntime-gpu wheel always lists CUDAExecutionProvider in
@@ -58,14 +59,21 @@ class Inference:
         self.sess = rt.InferenceSession(model_path, providers=preferred_providers, sess_options=sess_options)
 
     def infer(self, img_container: ImageContainer, use_raw=False):
+        """Run the model. For an image run in several 90 degree windows (converted_polar_image has
+        N > 1 entries) every window is run on its own and a ``WindowedResults`` list is returned."""
+        if use_raw:
+            return self._run(img_container.raw_polar_image.astype(np.float32))
+        images = img_container.converted_polar_image.astype(np.float32)
+        if images.shape[0] == 1:
+            return self._run(images)
+        return WindowedResults(self._run(images[i:i + 1]) for i in range(images.shape[0]))
+
+    def _run(self, image):
         # Run inference with ONNX Runtime
         input_name = self.sess.get_inputs()[0].name
 
         try:
-            if use_raw:
-                return self.sess.run(None, {input_name: img_container.raw_polar_image.astype(np.float32)})
-            else:
-                return self.sess.run(None, {input_name: img_container.converted_polar_image.astype(np.float32)})
+            return self.sess.run(None, {input_name: image})
         except rt.capi.onnxruntime_pybind11_state.RuntimeException as e:
             error_message = str(e)
             if "Failed to allocate memory" in error_message or "BFCArena::AllocateRawInternal" in error_message:

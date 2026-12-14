@@ -18,6 +18,7 @@ import cv2 as cv
 from h5py import File, Group, Dataset
 from mlgiddetect.preprocessing import contrast_correction
 from mlgiddetect.dataloader import ImageContainer, Labels
+from mlgiddetect.geometry import PolarGeometry
 
 
 sys.path.append("..")
@@ -119,7 +120,12 @@ def load_worker(data_loader: PyGIDDataset):
         f = File(data_loader.path, 'r')
         try:
             img_nrs = range(len(f[key]['data/img_gid_q'][()]))
-            data_loader.config.GEO_QMAX = np.sqrt(((f[key]['data/q_z'][-1]) ** 2) + ((f[key]['data/q_xy'][-1]) ** 2))
+            q_xy_axis = f[key]['data/q_xy'][()]
+            q_z_axis = f[key]['data/q_z'][()]
+            #q ranges of the image (q_xy may be negative, the beam may be outside the image)
+            data_loader.config.GEO_QXY_RANGE = (float(q_xy_axis[0]), float(q_xy_axis[-1]))
+            data_loader.config.GEO_QZ_RANGE = (float(q_z_axis[0]), float(q_z_axis[-1]))
+            data_loader.config.GEO_QMAX = np.hypot(max(abs(q_xy_axis[0]), abs(q_xy_axis[-1])), max(abs(q_z_axis[0]), abs(q_z_axis[-1])))
             data_loader.config.GEO_PIXELPERANGSTROEM = f[key]['data/img_gid_q'][0].shape[0] / f[key]['data/q_z'][-1]
 
         except:
@@ -140,6 +146,8 @@ def load_worker(data_loader: PyGIDDataset):
             img_container.h5_group = group.name
             img_container.q_z = group['data/q_z'][-1]
             img_container.q_xy = group['data/q_xy'][-1]
+            img_container.q_xy_axis = group['data/q_xy'][()]
+            img_container.q_z_axis = group['data/q_z'][()]
             f.close()
             data_loader.file_locked.release()               
             img_container.nr = i
@@ -182,12 +190,11 @@ def _load_fittedpeaks(f, key: str, frame_nr: int, data_loader: 'PyGIDDataset') -
     if len(peaks) == 0:
         return labels
 
-    polar_shape = data_loader.polar_img_shape
-    q_max = data_loader.config.GEO_QMAX
+    geometry = PolarGeometry.from_config(data_loader.config)
 
     radius = peaks['radius'].astype(np.float64)             # centre, q units
     radius_width = peaks['radius_width'].astype(np.float64) # full width, q units
-    angle = peaks['angle'].astype(np.float64)              # centre, degrees (0-90)
+    angle = peaks['angle'].astype(np.float64)              # centre, degrees (0-90, or 0-180 for negative q_xy)
     angle_width = peaks['angle_width'].astype(np.float64)  # full width, degrees
     is_ring = peaks['is_ring']
     visibility = peaks['visibility'].astype(np.int32)
@@ -199,18 +206,8 @@ def _load_fittedpeaks(f, key: str, frame_nr: int, data_loader: 'PyGIDDataset') -
         default=peaks['score'].astype(np.float32),
     ).astype(np.float32)
 
-    # Convert to polar image pixel coordinates
-    radius_pixel = radius / q_max * polar_shape[1]
-    radius_half_pixel = radius_width / q_max * polar_shape[1] / 2
-    angle_pixel = angle * polar_shape[0] / 90
-    angle_half_pixel = angle_width * polar_shape[0] / 90 / 2
-
-    boxes = np.stack([
-        radius_pixel - radius_half_pixel,  # x1
-        angle_pixel - angle_half_pixel,    # y1
-        radius_pixel + radius_half_pixel,  # x2
-        angle_pixel + angle_half_pixel,    # y2
-    ], axis=-1).astype(np.float32)
+    # Convert to polar canvas coordinates (same geometry as the preprocessing / decoding)
+    boxes = geometry.q_to_polar_boxes(radius, radius_width, angle, angle_width).astype(np.float32)
 
     # Exclude visibility=0 peaks (not reliably visible) from the ground truth.
     keep = visibility != 0
