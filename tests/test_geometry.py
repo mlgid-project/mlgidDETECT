@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from mlgiddetect.configuration import Config
-from mlgiddetect.geometry import PolarGeometry
+from mlgiddetect.geometry import PolarGeometry, stitch_windows
 from mlgiddetect.preprocessing import standard_preprocessing
 from mlgiddetect.preprocessing.geometry import calc_polar_image
 from mlgiddetect.postprocessing import (boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy,
@@ -113,7 +113,7 @@ def test_default_is_single_legacy_window():
 
 
 @pytest.mark.parametrize('case,n_windows', [('negative_qxy', 3), ('beam_outside', 1),
-                                            ('negative_qxy_beam_outside', 2)])
+                                            ('negative_qxy_beam_outside', 1)])
 def test_windows_cover_image_without_gaps(case, n_windows):
     qxy_range, qz_range = CASES[case]
     config, geometry = _config_and_geometry(qxy_range, qz_range, (N, N))
@@ -188,3 +188,153 @@ def test_pipeline_beam_outside_image():
     assert (np.asarray(container_out.radius) >= q[i0] - 0.1).all()
     qz_det, qxy_det = container_out.qzqxyboxes
     assert qxy_det.min() > q[i0] - 0.3 and qz_det.min() > q[i0] - 0.3
+
+
+# ------------------------------------------------------------------------------------------------
+# detection region (ROI_ANGLE_RANGE / ROI_Q_RANGE)
+# ------------------------------------------------------------------------------------------------
+
+def _roi_geometry(qxy, qz, angle=None, q=None, shape=(N, N)):
+    config, _ = _config_and_geometry(qxy, qz, shape)
+    config.ROI_ANGLE_RANGE, config.ROI_Q_RANGE = angle, q
+    return config, PolarGeometry.from_config(config)
+
+
+def test_roi_unset_changes_nothing():
+    _, plain = _config_and_geometry((0., 3.), (0., 3.), (N, N))
+    _, roi = _roi_geometry((0., 3.), (0., 3.))
+    assert not roi.roi_active
+    assert all(np.array_equal(a, b) for a, b in zip(plain.polar_grid(), roi.polar_grid()))
+
+
+def test_roi_zeroes_everything_outside_the_sector():
+    config, geometry = _roi_geometry((0., 3.), (0., 3.), angle=(20., 60.), q=(1.0, 2.0))
+    img = np.ones((N, N), dtype=np.float32)
+    canvas = calc_polar_image(config, img, geometry)
+    rows, cols = np.nonzero(canvas > 0.5)
+    angles = rows * geometry.deg_per_row
+    radii = cols / (canvas.shape[1] - 1) * geometry.q_max
+    assert angles.min() >= 20 - 0.2 and angles.max() <= 60 + 0.2
+    assert radii.min() >= 1.0 - 0.01 and radii.max() <= 2.0 + 0.01
+    # and the sector itself is filled
+    assert angles.min() < 20.5 and angles.max() > 59.5 and radii.min() < 1.01 and radii.max() > 1.99
+
+
+def test_roi_open_bounds():
+    _, geometry = _roi_geometry((0., 3.), (0., 3.), angle=(None, 45.), q=(1.0, None))
+    assert geometry.roi_angle_bounds == (0., 45.)
+    lo, hi = geometry.roi_q_bounds
+    assert lo == 1.0 and hi == pytest.approx(geometry.q_max)
+
+
+@pytest.mark.parametrize('angle,q', [((100., 120.), None), (None, (10., 20.)), ((60., 30.), None)])
+def test_roi_without_overlap_or_inverted_raises(angle, q):
+    _, geometry = _roi_geometry((0., 3.), (0., 3.), angle=angle, q=q)
+    with pytest.raises(ValueError):
+        geometry.windows()
+        geometry.polar_grid()
+
+
+@pytest.mark.parametrize('angle,n_windows,start', [
+    (None, 3, None),            # whole 0-180 image: all three windows
+    ((20., 70.), 1, 0),         # inside the first window
+    ((60., 100.), 1, 256),      # centred in the 45-135 window
+    ((100., 170.), 1, 511),     # only the 90-180 window
+    ((20., 130.), 2, None),
+])
+def test_roi_selects_the_minimal_windows(angle, n_windows, start):
+    _, geometry = _roi_geometry((-3., 3.), (0., 3.), angle=angle)
+    windows = geometry.windows()
+    assert len(windows) == n_windows
+    if start is not None:
+        assert windows[0].start == start
+
+
+def test_apply_roi_keeps_clips_and_drops():
+    _, geometry = _roi_geometry((0., 3.), (0., 3.), angle=(20., 60.), q=(1.0, 2.0))
+    rows, cols = geometry.polar_shape
+    x = lambda q: q / geometry.q_max * cols
+    y = lambda a: a * rows / 90.
+    boxes = np.array([
+        [x(1.4), y(30), x(1.5), y(40)],      # inside: unchanged
+        [x(1.8), y(30), x(2.1), y(40)],      # centre inside (1.95), sticks out radially: clipped at q = 2
+        [x(1.4), y(10), x(1.5), y(15)],      # centre outside in angle: dropped
+        [x(0.4), y(30), x(0.5), y(40)],      # centre outside in q: dropped
+    ])
+    keep, clipped = geometry.apply_roi(boxes)
+    assert keep.tolist() == [True, True, False, False]
+    assert np.allclose(clipped[0], boxes[0])
+    assert clipped[1, 2] == pytest.approx(x(2.0))
+
+
+def test_stitch_places_single_window_that_does_not_start_at_row_zero():
+    config, geometry = _roi_geometry((-3., 3.), (0., 3.), angle=(100., 170.))
+    window = geometry.windows()[0]
+    assert window.start == 511
+    imgs = np.ones((1, 1, 512, 1024), dtype=np.float32)
+    canvas = stitch_windows(geometry, imgs)
+    assert canvas.shape[0] == geometry.canvas_rows
+    assert canvas[:511].sum() == 0 and canvas[511:].min() == 1
+
+
+def test_roi_with_quazipolar_is_rejected():
+    config = Config()
+    config.PREPROCESSING_QUAZIPOLAR = True
+    config.ROI_ANGLE_RANGE = [10, 50]
+    with pytest.raises(ValueError):
+        standard_preprocessing(config, np.ones((50, 50), dtype=np.float32))
+
+
+def _roi_config(angle=None, q=None):
+    config = Config()
+    config.ROI_ANGLE_RANGE, config.ROI_Q_RANGE = angle, q
+    return config
+
+
+def test_pipeline_roi_limits_detections_to_the_region():
+    img, q = _example()
+    full, _ = _detect(Config(), img, q, q)
+    roi_angle, roi_q = (20., 70.), (1.0, 2.6)
+    out, container = _detect(_roi_config(roi_angle, roi_q), img, q, q)
+
+    assert len(out.boxes) > 0
+    angle, radius = np.asarray(out.angle), np.asarray(out.radius)
+    assert angle.min() >= roi_angle[0] - 0.3 and angle.max() <= roi_angle[1] + 0.3
+    assert radius.min() >= roi_q[0] - 0.02 and radius.max() <= roi_q[1] + 0.02
+    # the polar input outside the region is empty for the model
+    polar = container.raw_polar_image
+    rows, cols = polar.shape
+    geometry = PolarGeometry.from_config(out.config)
+    assert polar.any()
+    assert not polar[:int(0.9 * roi_angle[0] / 90 * rows)].any()                  # below the angle range
+    assert not polar[int(1.1 * roi_angle[1] / 90 * rows):].any()                  # above the angle range
+    assert not polar[:, int(1.02 * roi_q[1] / geometry.q_max * cols):].any()      # beyond the q range
+    assert not polar[:, :int(0.98 * roi_q[0] / geometry.q_max * cols)].any()      # below the q range
+    # most full-image detections inside the region are found again
+    a, r = np.asarray(full.angle), np.asarray(full.radius)
+    inside = (a >= roi_angle[0]) & (a <= roi_angle[1]) & (r >= roi_q[0]) & (r <= roi_q[1])
+    assert inside.sum() > 0
+    found = sum(np.any(np.abs(radius - ri) < 0.03) for ri in r[inside])
+    assert found >= 0.7 * inside.sum()      # (rings are clipped to the region; a narrow wedge would turn them into segments)
+
+
+def test_pipeline_roi_runs_only_the_needed_window_and_decodes_it_correctly():
+    img, q = _example()
+    wide = np.concatenate([img[:, :0:-1], img], axis=1)
+    q_xy = np.concatenate([-q[:0:-1], q])
+    full, full_container = _detect(Config(), wide, q_xy, q)
+    assert full_container.converted_polar_image.shape[0] == 3
+
+    roi_angle = (100., 170.)
+    out, container = _detect(_roi_config(roi_angle), wide, q_xy, q)
+    assert container.converted_polar_image.shape[0] == 1            # one model call instead of three
+    angle = np.asarray(out.angle)
+    assert len(angle) > 0 and angle.min() >= roi_angle[0] - 0.3 and angle.max() <= roi_angle[1] + 0.3
+    assert (out.qzqxyboxes[1] < 0).all()                            # all on the negative q_xy side
+
+    # same peaks as the full run (this guards the row offset of a single non-zero window)
+    fa, fr = np.asarray(full.angle), np.asarray(full.radius)
+    inside = (fa >= roi_angle[0]) & (fa <= roi_angle[1])
+    radius = np.asarray(out.radius)
+    matched = sum(np.any(np.abs(radius - ri) < 0.03) for ri in fr[inside])
+    assert inside.sum() > 0 and matched >= 0.7 * inside.sum()

@@ -15,6 +15,10 @@ from mlgiddetect.preprocessing import (preprocess_geometry, contrast_correction,
 def standard_preprocessing(config, raw_reciprocal_img: np.array, counter = None):
 
     config.GEO_RECIPROCAL_SHAPE = list(raw_reciprocal_img.shape)
+    if (config.ROI_ANGLE_RANGE is not None or config.ROI_Q_RANGE is not None) and \
+            (config.PREPROCESSING_QUAZIPOLAR or not config.PREPROCESSING_POLAR_CONVERSION):
+        raise ValueError('The detection region (ROI_ANGLE_RANGE / ROI_Q_RANGE) needs the regular polar conversion: '
+                         'PREPROCESSING_POLAR_CONVERSION: True and PREPROCESSING_QUAZIPOLAR: False.')
     if config.PREPROCESSING_QUAZIPOLAR and (config.GEO_QXY_RANGE is not None and config.GEO_QXY_RANGE[0] != 0 or
                                             config.GEO_QZ_RANGE is not None and config.GEO_QZ_RANGE[0] != 0):
         logging.warning('QUAZIPOLAR assumes an image that starts at q = 0; negative q_xy / a beam outside the image '

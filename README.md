@@ -81,6 +81,23 @@ own, and the boxes are merged in one coordinate system (rings found in several w
 Detected peaks then carry `angle` in 0–180° and a negative `q_xy` for peaks left of the q_z axis.
 All forward/inverse conversions live in `mlgiddetect/geometry.py` (`PolarGeometry`).
 
+### Restricting detection to a region
+
+To analyse only part of the image, set an angular and/or a radial q range. Everything else is not investigated
+by the model:
+
+```yaml
+ROI:
+  ANGLE_RANGE: [20, 70]    # polar angle in degrees from the +q_xy axis (0 = in-plane, 90 = q_z axis, 180 = -q_xy)
+  Q_RANGE: [1.0, 2.6]      # radial |q| = sqrt(q_xy² + q_z²) in Å⁻¹; use null for an open end, e.g. [1.0, null]
+```
+
+- Pixels outside the region are zero in the model input (the contrast correction is therefore computed on the region only).
+- For images wider than 90° only the windows needed to cover the region are run, e.g. `ANGLE_RANGE: [100, 170]` on a 0–180° image costs one model call instead of three.
+- Detections whose centre is outside the region are dropped; the others are clipped to the region border.
+- The model only sees the region, so very narrow regions change what it reports: a long ring seen through a thin wedge looks like a short segment. Use regions that contain a meaningful part of the peaks.
+- Not supported together with `PREPROCESSING.QUAZIPOLAR` or without the polar conversion.
+
 ### Model selection & ensemble
 
 Models are configured in the `MODEL` section of a config file. Each model slot accepts either a

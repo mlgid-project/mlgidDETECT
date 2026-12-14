@@ -17,6 +17,7 @@ Box coordinates ("label convention", identical to the training labels): x = r / 
 y = angle / 90 * rows. In this convention a box in the global canvas decodes with the same two
 constants as before, so :func:`mlgiddetect.postprocessing.geometry.polar_to_q` does not change.
 """
+import itertools
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 import logging
@@ -25,6 +26,8 @@ import numpy as np
 DEFAULT_POLAR_SHAPE: Tuple[int, int] = (512, 1024)
 #slack (degrees) when deciding whether an image extends beyond 90 degrees
 _ANGLE_TOL = 0.5
+#sampling coordinate for pixels outside the detection region: far outside the image, remap returns 0 there
+_FAR_OUTSIDE = -1e5
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,14 @@ class Window:
     y_hi: float = np.inf
 
 
+def _as_pair(value):
+    if value is None:
+        return None
+    if len(value) != 2:
+        raise ValueError(f'a range needs exactly two entries [min, max] (use null for an open end), got {value!r}')
+    return (None if value[0] is None else float(value[0]), None if value[1] is None else float(value[1]))
+
+
 @dataclass(frozen=True)
 class PolarGeometry:
     #(rows, cols) of the reciprocal-space image: rows run along q_z, columns along q_xy
@@ -51,6 +62,10 @@ class PolarGeometry:
     window_mode: str = 'sliding'
     #boxes closer than this (degrees) to an internal window edge are dropped (seen centred elsewhere)
     window_margin_deg: float = 6.0
+    #detection region (None = whole image): polar angle range in degrees and radial |q| range in 1/A,
+    #either bound may be None (open). Pixels outside are zero for the model, boxes are clipped to it.
+    roi_angle: Optional[Tuple[Optional[float], Optional[float]]] = None
+    roi_q: Optional[Tuple[Optional[float], Optional[float]]] = None
 
     # ----------------------------------------------------------------- construction
     @classmethod
@@ -72,7 +87,9 @@ class PolarGeometry:
                    q_z_range=(float(qz[0]), float(qz[1])),
                    polar_shape=tuple(config.PREPROCESSING_POLAR_SHAPE),
                    window_mode=getattr(config, 'PREPROCESSING_WINDOW_MODE', 'sliding'),
-                   window_margin_deg=getattr(config, 'PREPROCESSING_WINDOW_MARGIN_DEG', 6.0))
+                   window_margin_deg=getattr(config, 'PREPROCESSING_WINDOW_MARGIN_DEG', 6.0),
+                   roi_angle=_as_pair(getattr(config, 'ROI_ANGLE_RANGE', None)),
+                   roi_q=_as_pair(getattr(config, 'ROI_Q_RANGE', None)))
 
     # ----------------------------------------------------------------- reciprocal image
     @property
@@ -103,6 +120,71 @@ class PolarGeometry:
         angles = [np.degrees(np.arctan2(z, x)) for x in self.q_xy_range for z in zs]
         return float(min(angles)), float(max(angles))
 
+    @property
+    def q_near(self) -> float:
+        """Smallest |q| of the image (distance of the origin to the image rectangle; 0 if it contains the origin)."""
+        dx = max(self.q_xy_range[0], -self.q_xy_range[1], 0.)
+        dz = max(self.q_z_range[0], -self.q_z_range[1], 0.)
+        return float(np.hypot(dx, dz))
+
+    # ----------------------------------------------------------------- detection region
+    @property
+    def roi_active(self) -> bool:
+        return self.roi_angle is not None or self.roi_q is not None
+
+    @staticmethod
+    def _resolve(pair, lo_default, hi_default, name):
+        lo = lo_default if pair is None or pair[0] is None else pair[0]
+        hi = hi_default if pair is None or pair[1] is None else pair[1]
+        if hi <= lo:
+            raise ValueError(f'{name}: max ({hi}) must be larger than min ({lo})')
+        return float(lo), float(hi)
+
+    @property
+    def roi_angle_bounds(self) -> Tuple[float, float]:
+        """Angle range (degrees) of the detection region, open bounds resolved to 0 / 180."""
+        lo, hi = self._resolve(self.roi_angle, 0., 180., 'ROI_ANGLE_RANGE')
+        return max(lo, 0.), min(hi, 180.)
+
+    @property
+    def roi_q_bounds(self) -> Tuple[float, float]:
+        """Radial |q| range (1/A) of the detection region, open bounds resolved to 0 / q_max."""
+        lo, hi = self._resolve(self.roi_q, 0., self.q_max, 'ROI_Q_RANGE')
+        return max(lo, 0.), min(hi, self.q_max)
+
+    def effective_extent(self) -> Tuple[float, float]:
+        """Angular extent (degrees) that has to be analysed: image extent intersected with the region."""
+        lo, hi = self.angular_extent()
+        if self.roi_angle is not None:
+            a_lo, a_hi = self.roi_angle_bounds
+            lo, hi = max(lo, a_lo), min(hi, a_hi)
+            if hi <= lo:
+                raise ValueError(f'ROI_ANGLE_RANGE {self.roi_angle} does not overlap the image, which covers '
+                                 f'{self.angular_extent()[0]:.1f} - {self.angular_extent()[1]:.1f} degrees')
+        if self.roi_q is not None:
+            q_lo, q_hi = self.roi_q_bounds
+            if q_hi < self.q_near or q_lo > self.q_max:
+                raise ValueError(f'ROI_Q_RANGE {self.roi_q} does not overlap the image, which covers '
+                                 f'|q| = {self.q_near:.2f} - {self.q_max:.2f} 1/A')
+        return lo, hi
+
+    def apply_roi(self, boxes) -> Tuple[np.ndarray, np.ndarray]:
+        """Boxes (N, 4) xyxy in global label coordinates -> (keep mask, boxes clipped to the region).
+
+        A box is kept if its centre is inside the region; it is then clipped to the region borders."""
+        boxes = np.array(boxes, dtype=np.float64, copy=True).reshape(-1, 4)
+        if not self.roi_active:
+            return np.ones(len(boxes), dtype=bool), boxes
+        rows, cols = self.polar_shape
+        a_lo, a_hi = self.roi_angle_bounds
+        q_lo, q_hi = self.roi_q_bounds
+        r = (boxes[:, 0] + boxes[:, 2]) / 2 / cols * self.q_max
+        a = (boxes[:, 1] + boxes[:, 3]) / 2 * 90. / rows
+        keep = (r >= q_lo) & (r <= q_hi) & (a >= a_lo) & (a <= a_hi)
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], q_lo / self.q_max * cols, q_hi / self.q_max * cols)
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], a_lo * rows / 90., a_hi * rows / 90.)
+        return keep, boxes
+
     # ----------------------------------------------------------------- polar canvas
     @property
     def window_rows(self) -> int:
@@ -116,7 +198,7 @@ class PolarGeometry:
     @property
     def canvas_rows(self) -> int:
         """Rows of the full polar canvas: one window for <= 90 degrees, else 0-180 degrees."""
-        if self.angular_extent()[1] <= 90. + _ANGLE_TOL:
+        if self.effective_extent()[1] <= 90. + _ANGLE_TOL:
             return self.window_rows
         return 2 * (self.window_rows - 1) + 1
 
@@ -136,6 +218,17 @@ class PolarGeometry:
         qz = r[None, :] * np.sin(phi)[:, None]
         x_px = (qxy - self.q_xy_range[0]) / self.dq_xy
         z_px = (qz - self.q_z_range[0]) / self.dq_z
+        if self.roi_active:
+            #outside the detection region: sample far outside the image -> 0 (not seen by the model)
+            a_lo, a_hi = self.roi_angle_bounds
+            q_lo, q_hi = self.roi_q_bounds
+            angles = np.arange(rows) * self.deg_per_row
+            row_ok = (angles >= a_lo - self.deg_per_row / 2) & (angles <= a_hi + self.deg_per_row / 2)
+            dr = self.q_max / (cols - 1)
+            col_ok = (r >= q_lo - dr / 2) & (r <= q_hi + dr / 2)
+            outside = ~row_ok[:, None] | ~col_ok[None, :]
+            x_px[outside] = _FAR_OUTSIDE
+            z_px[outside] = _FAR_OUTSIDE
         return x_px, z_px
 
     # ----------------------------------------------------------------- windows
@@ -158,24 +251,40 @@ class PolarGeometry:
             k = int(np.ceil((n - hw) / (hw / 2))) + 1
             specs = [(int(round(s)), False) for s in np.linspace(0, n - hw, k)]
 
-        lo, hi = self.angular_extent()
-        #windows that contain image content; a sliver of < 2 degrees is left to the neighbouring window
-        kept = [(start, flip) for start, flip in specs
-                if min(hi, (start + hw - 1) * self.deg_per_row) - max(lo, start * self.deg_per_row) >= 2.]
-        if not kept:
-            kept = [specs[int(np.argmax([min(hi, (st + hw - 1) * self.deg_per_row) - max(lo, st * self.deg_per_row)
-                                         for st, _ in specs]))]]
+        #smallest set of windows whose trusted zones cover everything that has to be analysed
+        lo, hi = self.effective_extent()
+        y_from, y_to = lo * hw / 90., hi * hw / 90.
+        for size in range(1, len(specs) + 1):
+            for subset in itertools.combinations(specs, size):
+                wins = self._with_zones(subset, margin)
+                if self._covers(wins, y_from, y_to):
+                    return wins
+        return self._with_zones(specs, margin)
 
+    def _with_zones(self, specs, margin: int) -> List[Window]:
+        hw = self.window_rows
         out = []
-        for start, flip in kept:
+        for start, flip in specs:
             y0, y1 = self._label_offset(start), self._label_offset(start) + hw
-            #only edges that are shared with another kept window are margin-protected
-            has_prev = any(st < start for st, _ in kept)
-            has_next = any(st > start for st, _ in kept)
+            #only edges that are shared with another chosen window are margin-protected
+            has_prev = any(st < start for st, _ in specs)
+            has_next = any(st > start for st, _ in specs)
             y_lo = y0 + margin if has_prev else -np.inf
             y_hi = y1 - margin if has_next else np.inf
             out.append(Window(start, flip, y_lo, y_hi))
         return out
+
+    def _covers(self, windows: List[Window], y_from: float, y_to: float, tol: float = 2.) -> bool:
+        """Do the trusted zones of the windows (clipped to the window itself) cover [y_from, y_to]?"""
+        zones = []
+        for w in windows:
+            y0 = self._label_offset(w.start)
+            zones.append((max(w.y_lo, y0), min(w.y_hi, y0 + self.window_rows)))
+        reach = y_from
+        for lo, hi in sorted(zones):
+            if lo <= reach + tol:
+                reach = max(reach, hi)
+        return reach >= y_to - tol
 
     def crop_window(self, canvas: np.ndarray, window: Window) -> np.ndarray:
         """Cut one window out of the polar canvas (rows reversed for mirrored windows)."""
@@ -220,7 +329,7 @@ def stitch_windows(geometry: PolarGeometry, windows_img: np.ndarray) -> np.ndarr
     """Merge the (N, 1, rows, cols) model inputs into one (canvas_rows, cols) image (for plotting)."""
     wins = geometry.windows()
     imgs = np.asarray(windows_img)
-    if len(wins) == 1:
+    if geometry.is_single_window:
         return imgs[0, 0]
     canvas = np.zeros((geometry.canvas_rows, imgs.shape[-1]), dtype=imgs.dtype)
     for w, img in zip(wins, imgs):

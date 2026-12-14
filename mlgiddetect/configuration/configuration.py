@@ -44,6 +44,12 @@ class Config:
         #GEO_QXY_RANGE: [0.5, 3.5] / GEO_QZ_RANGE: [0.3, 3.5] if the beam (q = 0) is outside the image.
         self.GEO_QXY_RANGE = None
         self.GEO_QZ_RANGE = None
+        #Detection region (default None = whole image). Only this region is analysed by the model: pixels outside are zero,
+        #windows that are not needed are not run and boxes are clipped to the region.
+        #[min, max] polar angle in degrees from the +q_xy axis (0 = in-plane, 90 = q_z axis, 180 = -q_xy); either bound may be None (open)
+        self.ROI_ANGLE_RANGE = None
+        #[min, max] radial |q| = sqrt(q_xy² + q_z²) in Å⁻¹; either bound may be None (open)
+        self.ROI_Q_RANGE = None
         #Maximum q value (image-corner diagonal, sqrt(q_z² + q_xy²)) used to convert polar detections back to q; None means it is derived at runtime.
         self.GEO_QMAX = None
         #use CUDA for preprocessing if available

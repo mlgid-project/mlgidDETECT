@@ -5,6 +5,40 @@ from mlgiddetect.geometry import PolarGeometry, WindowedResults
 from mlgiddetect.postprocessing.utils import filter_boxes, onnx_to_xyxy, merge_window_boxes
 from mlgiddetect.postprocessing import boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy, SmallQFilter, MergeBoxesPostprocessing, StandardPostprocessing, polar_to_cartesian
 
+def _roi_active(config):
+    return getattr(config, 'ROI_ANGLE_RANGE', None) is not None or getattr(config, 'ROI_Q_RANGE', None) is not None
+
+
+def _as_windowed(config, raw_results):
+    """A single window that is not the first one (image / detection region only covers e.g. 100-170 degrees)
+    comes back from the model as a plain result; mark it as windowed so it is decoded with its row offset.
+    Untouched (legacy) when neither q ranges nor a detection region are configured."""
+    if isinstance(raw_results, WindowedResults):
+        return raw_results
+    if config.GEO_QXY_RANGE is None and config.GEO_QZ_RANGE is None and not _roi_active(config):
+        return raw_results
+    windows = PolarGeometry.from_config(config).windows()
+    if len(windows) == 1 and (windows[0].start != 0 or windows[0].flip):
+        return WindowedResults([raw_results])
+    return raw_results
+
+
+def _apply_roi(config, img_container):
+    """Keep only boxes whose centre is inside the detection region and clip them to its borders."""
+    if not _roi_active(config) or img_container.boxes is None or len(img_container.boxes) == 0:
+        return img_container
+    keep, clipped = PolarGeometry.from_config(config).apply_roi(img_container.boxes.numpy())
+    keep_t = torch.from_numpy(keep)
+    img_container.boxes = torch.from_numpy(clipped).to(img_container.boxes.dtype)[keep_t]
+    img_container.scores = img_container.scores[keep_t]
+    labels = getattr(img_container, 'pred_labels', None)
+    if labels is not None and len(labels) == len(keep):
+        img_container.pred_labels = labels[keep_t]
+    if img_container.is_ring is not None and len(img_container.is_ring) == len(keep):
+        img_container.is_ring = [r for r, k in zip(img_container.is_ring, keep) if k]
+    return img_container
+
+
 def _is_empty(raw_results):
     if isinstance(raw_results, WindowedResults):
         return any(r[0].size == 0 for r in raw_results)
@@ -74,6 +108,7 @@ def standard_postprocessing(img_container, raw_results):
         return img_container
 
     config = img_container.config
+    raw_results = _as_windowed(config, raw_results)
     windowed = isinstance(raw_results, WindowedResults)
     if windowed:
         #image spans more than 90 degrees: one result per window -> pooled boxes in global coordinates
@@ -91,6 +126,7 @@ def standard_postprocessing(img_container, raw_results):
             img_container.boxes, img_container.scores = torch.tensor(raw_results[0]), torch.tensor(raw_results[1])
         img_container.boxes, img_container.scores = _frcnn_postprocessing(img_container.boxes, img_container.scores)
         img_container.is_ring = [0] * len(img_container.boxes)
+    img_container = _apply_roi(config, img_container)
     return _polar_boxes_to_xy(config, img_container)
 
 
@@ -116,6 +152,7 @@ def ensemble_postprocessing(img_container, raw_results_list):
         return img_container
     config = img_container.config
     assert config.MODEL_TYPE == 'dino', 'ensemble_postprocessing supports MODEL_TYPE=dino only'
+    raw_results_list = [_as_windowed(config, r) for r in raw_results_list]
 
     boxes, scores, labels = [], [], []
     for raw in raw_results_list:
@@ -126,4 +163,5 @@ def ensemble_postprocessing(img_container, raw_results_list):
     img_container.pred_labels = torch.cat(labels)
 
     img_container = filter_boxes(config, img_container)          # class-aware NMS over the pool
+    img_container = _apply_roi(config, img_container)
     return _polar_boxes_to_xy(config, img_container)
