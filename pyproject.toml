@@ -25,7 +25,23 @@ dependencies = [
     "onnxruntime-gpu==1.26.0; python_version >= '3.11'",
     "onnxruntime-gpu==1.23.2; python_version == '3.10'",
     "onnxruntime-gpu==1.19.2; python_version < '3.10'",
-    "opencv-python"
+    "opencv-python<5",   # 5.x changes the preprocessing results
+    "onnx",   # MODEL.SKIP_BLOCKS and MODEL.TENSORRT edit the model graph
+]
+
+[project.optional-dependencies]
+# Everything for NVIDIA GPUs: pip install -e ".[gpu]", in a fresh environment.
+gpu = [
+    # torch from PyPI brings the CUDA libraries. Up to 2.10 these are CUDA 12, which the onnxruntime-gpu pins
+    # above and TensorRT need; 2.11+ bring CUDA 13 and everything would silently run on the CPU.
+    "torch>=2.9,<2.11; python_version >= '3.10'",
+    "torchvision>=0.24,<0.26; python_version >= '3.10'",
+    "torch>=2.7,<2.9; python_version < '3.10'",    # without a floor pip picks a CUDA 11 torch here
+    "cupy-cuda12x[ctk]>=14; python_version >= '3.10' and sys_platform != 'darwin'",
+    "cupy-cuda12x[ctk]; python_version < '3.10' and sys_platform != 'darwin'",
+    # no Python bindings for 3.14 yet: MODEL.TENSORRT then falls back to ONNX Runtime
+    "tensorrt-cu12-libs==10.14.1.48.post1; python_version < '3.14' and sys_platform != 'darwin'",
+    "tensorrt-cu12-bindings==10.14.1.48.post1; python_version < '3.14' and sys_platform != 'darwin'",
 ]
 
 [tool.setuptools.packages.find]

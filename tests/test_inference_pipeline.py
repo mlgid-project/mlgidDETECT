@@ -116,6 +116,18 @@ def test_use_plugin_attention():
     assert not any(name.endswith('Transpose_9') for name in names)
 
 
+def test_removing_unused_nodes_keeps_what_subgraphs_read():
+    onnx = pytest.importorskip('onnx')
+    from onnx import helper
+    value = lambda name: helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1])
+    inner = helper.make_graph([helper.make_node('Relu', ['outer'], ['result'])], 'branch', [], [value('result')])
+    nodes = [helper.make_node('Constant', [], ['outer'], value_float=1.0),
+             helper.make_node('If', ['flag'], ['out'], then_branch=inner, else_branch=inner)]
+    graph = helper.make_graph(nodes, 'g', [value('flag')], [value('out')])
+    dino_graph._remove_unused(graph, list(graph.node))
+    assert [node.op_type for node in graph.node] == ['Constant', 'If']
+
+
 def test_graph_edits_reject_an_unknown_model():
     onnx = pytest.importorskip('onnx')
     for edit in (dino_graph.skip_backbone_blocks, dino_graph.use_plugin_attention):

@@ -28,7 +28,11 @@ def _cuda_driver_usable():
 def _tensorrt_session(model_path, skip_blocks):
     """The TensorRT session, or None if it cannot be set up on this machine."""
     try:
-        return TensorRTSession(model_path, skip_blocks)
+        try:
+            return TensorRTSession(model_path, skip_blocks)
+        except dino_graph.NoSkippableBlocks as e:
+            logging.warning('MODEL.SKIP_BLOCKS: %s. Running the full model.', e)
+            return TensorRTSession(model_path, False)
     except ImportError as e:
         logging.warning('MODEL.TENSORRT: %s. Using ONNX Runtime instead. See the README section on TensorRT '
                         'for the packages that are needed.', e)
@@ -41,7 +45,10 @@ def _model_without_blocks(model_path):
     """The model without the skipped backbone blocks, serialized for ONNX Runtime; the file path if that fails."""
     try:
         import onnx
-        return dino_graph.skip_backbone_blocks(onnx.load(model_path)).SerializeToString()
+        #weights in separate files are only read once it is clear that blocks can be skipped
+        model = dino_graph.skip_backbone_blocks(onnx.load(model_path, load_external_data=False))
+        onnx.load_external_data_for_model(model, os.path.dirname(os.path.abspath(model_path)))
+        return model.SerializeToString()
     except (ImportError, ValueError) as e:
         logging.warning('MODEL.SKIP_BLOCKS: %s. Running the full model.', e)
         return model_path
@@ -96,11 +103,14 @@ class Inference:
             else:
                 self.sess = _tensorrt_session(model_path, skip_blocks)
                 if self.sess is not None:
-                    logging.info('Using TensorRT (FP16)%s', ' without 14 backbone blocks' if skip_blocks else '')
+                    logging.info('Using TensorRT (FP16)%s', ' without 14 backbone blocks' if self.sess.skips_blocks else '')
                     return
 
         model = _model_without_blocks(model_path) if skip_blocks else model_path
         self.sess = rt.InferenceSession(model, providers=preferred_providers, sess_options=sess_options)
+        if use_gpu and 'CUDAExecutionProvider' not in self.sess.get_providers():
+            logging.warning('A GPU was found but ONNX Runtime could not use it (are the CUDA 12 libraries missing?). '
+                            'Running on the CPU. See the GPU installation in the README.')
 
     def infer(self, img_container: ImageContainer, use_raw=False):
         """Run the model. For an image run in several 90 degree windows (converted_polar_image has

@@ -125,26 +125,29 @@ def engine_path(model_path, skip_blocks, trt_version, gpu_name):
 
     The name changes with the model file, SKIP_BLOCKS, the code that builds the engine, the TensorRT version and the GPU,
     so an engine that does not fit any more is never loaded."""
-    stat = os.stat(model_path)
+    #models over 2 GB keep their weights in a second file
+    files = [str(model_path)] + [name for name in (f'{model_path}.data', f'{model_path}_data') if os.path.exists(name)]
+    stats = '|'.join(f'{os.stat(name).st_size}|{os.stat(name).st_mtime_ns}' for name in files)
     code = Path(__file__).read_bytes() + Path(dino_graph.__file__).read_bytes()
-    key = f'{os.path.abspath(model_path)}|{stat.st_size}|{stat.st_mtime_ns}|{skip_blocks}|{trt_version}|{gpu_name}'
+    key = f'{os.path.abspath(model_path)}|{stats}|{skip_blocks}|{trt_version}|{gpu_name}'
     digest = hashlib.sha256(key.encode() + code).hexdigest()[:16]
     return path_utils.get_data_dir() / 'trt_cache' / f'{Path(model_path).stem}-{digest}' / 'dino.engine'
 
 
 def _build_engine(trt, model_path, skip_blocks, path):
     import onnx
-    logging.info('Building the TensorRT engine (first start only, about a minute): %s', path)
-    model = onnx.load(model_path)
+    model = onnx.load(model_path, load_external_data=False)
     if skip_blocks:
         dino_graph.skip_backbone_blocks(model)
     dino_graph.use_plugin_attention(model)
+    logging.info('Building the TensorRT engine (first start only, a few minutes for large models): %s', path)
     logger = trt.Logger(trt.Logger.ERROR)
     builder = trt.Builder(logger)
     network = builder.create_network(0)
     parser = trt.OnnxParser(network, logger)
-    if not parser.parse(model.SerializeToString()):
-        errors = '; '.join(str(parser.get_error(i)) for i in range(parser.get_num_errors()))
+    #the path tells TensorRT where the weight files are that models over 2 GB keep beside the graph
+    if not parser.parse(model.SerializeToString(), os.path.abspath(model_path)):
+        errors = '; '.join(str(parser.get_error(i)) for i in range(parser.num_errors))
         raise RuntimeError(f'TensorRT could not read the rewritten model: {errors}')
     builder_config = builder.create_builder_config()
     builder_config.set_flag(trt.BuilderFlag.FP16)
@@ -164,6 +167,7 @@ class TensorRTSession:
         trt = _import_tensorrt()
         import cupy as cp
         self._cp = cp
+        self.skips_blocks = skip_blocks
         _register_plugin(trt)
         gpu_name = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)['name'].decode()
         path = engine_path(model_path, skip_blocks, trt.__version__, gpu_name)

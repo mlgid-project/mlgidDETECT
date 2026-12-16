@@ -6,6 +6,10 @@ Needs only the onnx package. Both edits raise ValueError if the graph is not the
 KEPT_BLOCKS = (0, 5, 10, 15)
 PLUGIN_DOMAIN = 'giwaxs'
 
+
+class NoSkippableBlocks(ValueError):
+    """The model has another backbone than the Swin-L that the block skipping was made for."""
+
 _STAGE = '/model/backbone/backbone.0/layers.2/blocks.'
 _NUM_BLOCKS = 18
 _ENCODER = '/model/transformer/encoder/layers.{}/self_attn'
@@ -18,6 +22,16 @@ def _output_of(nodes, name):
     return nodes[name].output[0]
 
 
+def _names_read(node):
+    """The values a node reads, including those that only its subgraphs (If, Loop) refer to."""
+    names = set(node.input)
+    for attribute in node.attribute:
+        for subgraph in ([attribute.g] if attribute.HasField('g') else []) + list(attribute.graphs):
+            for inner in subgraph.node:
+                names |= _names_read(inner)
+    return names
+
+
 def _remove_unused(graph, nodes):
     """Keep only the given nodes and weights that an output of the graph depends on."""
     needed = {output.name for output in graph.output}
@@ -25,7 +39,7 @@ def _remove_unused(graph, nodes):
     for node in reversed(nodes):
         if needed.intersection(node.output):
             used.append(node)
-            needed.update(node.input)
+            needed.update(_names_read(node))
     del graph.node[:]
     graph.node.extend(reversed(used))
     initializers = [tensor for tensor in graph.initializer if tensor.name in needed]
@@ -38,6 +52,8 @@ def skip_backbone_blocks(model):
     """Skip 14 of the 18 blocks of the third backbone stage, in place. This changes the detections."""
     graph = model.graph
     nodes = {node.name: node for node in graph.node}
+    if any(f'{_STAGE}{i}/Add_1' not in nodes for i in range(_NUM_BLOCKS)):
+        raise NoSkippableBlocks('this model does not have the Swin-L backbone that blocks can be skipped in')
     #whoever read the output of a skipped block reads its input instead
     replaced = {}
     for i in range(_NUM_BLOCKS):

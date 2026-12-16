@@ -12,31 +12,55 @@ This package is included in the [`mlgidBASE` package](https://github.com/mlgid-p
 
 ## Installation
 
-### Install Conda environment (recommended)
-* Install miniconda
-[https://docs.anaconda.com/miniconda/#quick-command-line-install](https://docs.anaconda.com/miniconda/#quick-command-line-install)
+Use a new environment with Python 3.11 to 3.13 (other versions install, but 3.14 has no TensorRT yet):
 
-* Move into directory:
-```cd mlgidDETECT```
+```
+conda create -n mlgiddetect python=3.12 pip
+conda activate mlgiddetect
+cd mlgidDETECT
+```
 
-* (Option 1) Create environment with CPU and optional GPU inference\
-```cd setup```\
-```conda env create -f conda_cpu.yaml```\
-```conda activate mlgiddetect-cpu```\
+Then pick **one** of the two:
 
-* (Option 2) Create environment with with additional GPU preprocessing\
-```cd setup```\
-```python setup_cuda.py```\
-```conda activate mlgiddetect-gpu```\
-```conda env config vars set LD_LIBRARY_PATH=${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH}```\
-```conda deactivate```\
-```conda activate mlgiddetect-gpu```\
-Set ```PREPROCESSING CUDA: True``` in the config file
+**GPU (NVIDIA)**: installs everything, including the CUDA libraries, CuPy and TensorRT. Only the NVIDIA driver
+has to be present on the machine. Downloads several GB. Tested on Linux x86_64 with Python 3.12.
 
+```
+pip install -e ".[gpu]"
+```
 
-### Install package with pip
-* Install package \
-```pip install mlgiddetect```
+**CPU**:
+
+```
+pip install -e .
+```
+
+On a machine without a GPU you can save a large download by installing the CPU build of PyTorch first:
+`pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`
+
+Notes:
+* Plain `pip install -e .` on a GPU machine installs a PyTorch with CUDA 13, which the pinned ONNX Runtime cannot
+  use: a warning is logged and the model runs on the CPU. Use `.[gpu]` there.
+* If `import cv2` fails with a missing `libGL` (servers without a desktop), run
+  `pip uninstall -y opencv-python && pip install opencv-python-headless`.
+* The package is also on PyPI: `pip install mlgiddetect`.
+
+### Optional: preprocessing on the GPU
+
+`PREPROCESSING CUDA: True` needs a special OpenCV build with CUDA, which is not on PyPI. The script below creates
+a conda environment with it:
+
+```
+cd setup
+python setup_cuda.py
+conda activate mlgiddetect-gpu
+conda env config vars set LD_LIBRARY_PATH=${CONDA_PREFIX}/lib:${LD_LIBRARY_PATH}
+conda deactivate
+conda activate mlgiddetect-gpu
+```
+
+This environment mixes CUDA libraries from conda with ones from the system, which can make inference without
+`TENSORRT` considerably slower than in the pip environment above.
 
 ## Usage
 
@@ -163,26 +187,20 @@ MODEL:
   SKIP_BLOCKS: True     # skip 14 of the 18 blocks of the third backbone stage, changes the detections
 ```
 
-Measured on an RTX 5070, one model, per model call. AP on the two labelled test sets (organic, 41 images):
+Measured on an RTX 5070 with the `.[gpu]` installation, one model, per model call. AP on the two labelled test sets
+(organic, 41 images):
 
-| TENSORRT | SKIP_BLOCKS | time   | AP            |
-|----------|-------------|--------|---------------|
-| False    | False       | 262 ms | 0.552 / 0.759 |
-| True     | False       | 18 ms  | 0.548 / 0.764 |
-| True     | True        | 12 ms  | 0.541 / 0.756 |
-| False    | True        | 160 ms | 0.538 / 0.760 |
+| TENSORRT | SKIP_BLOCKS | time        | AP            |
+|----------|-------------|-------------|---------------|
+| False    | False       | about 135 ms | 0.552 / 0.759 |
+| True     | False       | 19 ms       | 0.550 / 0.764 |
+| True     | True        | 13 ms       | 0.540 / 0.756 |
 
 The blocks to skip were chosen on these test sets, so check `SKIP_BLOCKS` on your own data. It is not applied to the
 second model of the ensemble, because `ssl_pretrain` loses much more AP without them.
 Ensemble AP: 0.603 / 0.779 with both off, 0.597 / 0.772 with `TENSORRT`, 0.595 / 0.766 with both on.
 
-`SKIP_BLOCKS` needs `pip install onnx`. `TENSORRT` needs onnx, cupy and TensorRT with its Python bindings
-(tested with 10.14.1):
-
-```
-pip install onnx cupy-cuda12x
-pip install "tensorrt-cu12-libs==10.14.1.48.post1" "tensorrt-cu12-bindings==10.14.1.48.post1" --extra-index-url https://pypi.nvidia.com
-```
+`TENSORRT` needs the GPU installation above.
 
 - With `TENSORRT`, the first start compiles an engine for each model, which takes about a minute. It is cached in
   `~/.local/share/mlgiddetect/trt_cache` (about 0.3 to 0.6 GB per model) and rebuilt when the model file,
