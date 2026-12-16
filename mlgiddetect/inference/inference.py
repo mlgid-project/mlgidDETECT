@@ -1,6 +1,9 @@
 import os
 import sys
+import hashlib
 import logging
+from importlib import metadata
+from pathlib import Path
 import numpy as np
 import onnxruntime as rt
 from mlgiddetect.utils import path_utils
@@ -20,6 +23,44 @@ def _cuda_driver_usable():
     return (libcuda.cuInit(0) == 0 and
             libcuda.cuDeviceGetCount(ctypes.byref(count)) == 0 and
             count.value > 0)
+
+
+def _engine_cache_dir(model_path):
+    """Folder for the compiled TensorRT engine of one model.
+
+    ONNX Runtime re-uses a cached engine without noticing that the model or the libraries changed,
+    so the folder name contains the model file (path, size, mtime) and both library versions."""
+    stat = os.stat(model_path)
+    try:
+        trt_version = metadata.version('tensorrt-cu12-libs')
+    except metadata.PackageNotFoundError:
+        trt_version = 'system'
+    key = f'{os.path.abspath(model_path)}|{stat.st_size}|{stat.st_mtime_ns}|{rt.__version__}|{trt_version}'
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    return path_utils.get_data_dir() / 'trt_cache' / f'{Path(model_path).stem}-{digest}'
+
+
+def _tensorrt_provider(model_path):
+    """The TensorRT (FP16) provider entry, or None if TensorRT cannot be used on this machine."""
+    if 'TensorrtExecutionProvider' not in rt.get_available_providers():
+        logging.warning('MODEL.TENSORRT: this onnxruntime build has no TensorRT provider, using CUDA.')
+        return None
+    try:
+        import tensorrt_libs  # noqa: F401  (pip package; importing it loads the TensorRT libraries)
+    except ImportError:
+        pass  # a system-wide TensorRT installation works as well
+    import ctypes
+    try:
+        ctypes.CDLL('nvinfer_10.dll' if sys.platform == 'win32' else 'libnvinfer.so.10')
+    except OSError:
+        logging.warning('MODEL.TENSORRT: the TensorRT 10 libraries were not found, using CUDA. Install them with\n'
+                        '  pip install "tensorrt-cu12-libs>=10.9,<11" --extra-index-url https://pypi.nvidia.com')
+        return None
+    cache_dir = _engine_cache_dir(model_path)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return ('TensorrtExecutionProvider', {'trt_fp16_enable': 'True',
+                                          'trt_engine_cache_enable': 'True',
+                                          'trt_engine_cache_path': str(cache_dir)})
 
 
 class Inference:
@@ -52,10 +93,25 @@ class Inference:
         preferred_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_gpu \
             else ["CPUExecutionProvider"]
 
-        if preferred_providers[0] == 'CUDAExecutionProvider':
+        if use_gpu:
             logging.info("Using the GPU for inference")
             sess_options.intra_op_num_threads = 1
+
+        tensorrt = None
+        if getattr(config, 'MODEL_TENSORRT', False):
+            if config.MODEL_TYPE != 'dino':
+                logging.warning('MODEL.TENSORRT is only supported for dino models, ignoring it.')
+            elif use_gpu:
+                tensorrt = _tensorrt_provider(model_path)
+            else:
+                logging.warning('MODEL.TENSORRT needs a usable GPU, using the CPU.')
+        if tensorrt:
+            preferred_providers.insert(0, tensorrt)
+            logging.info('Using TensorRT (FP16). The first start builds the engine, which can take a few minutes.')
+
         self.sess = rt.InferenceSession(model_path, providers=preferred_providers, sess_options=sess_options)
+        if tensorrt and self.sess.get_providers()[0] != 'TensorrtExecutionProvider':
+            logging.warning('TensorRT could not be initialised, running on %s instead.', self.sess.get_providers()[0])
 
     def infer(self, img_container: ImageContainer, use_raw=False):
         # Run inference with ONNX Runtime

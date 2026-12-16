@@ -56,6 +56,30 @@ def test_provider_selection_matches_environment():
         assert sess.get_providers() == ['CPUExecutionProvider']
 
 
+def test_tensorrt_unavailable_falls_back(monkeypatch):
+    # An onnxruntime build without the TensorRT provider must not be asked for it.
+    monkeypatch.setattr(inference_module.rt, 'get_available_providers', lambda: ['CPUExecutionProvider'])
+    assert inference_module._tensorrt_provider('model.onnx') is None
+
+
+def test_tensorrt_flag_is_ignored_on_cpu():
+    config = Config()
+    config.MODEL_FORCE_CPU = True
+    config.MODEL_TENSORRT = True
+    sess = Inference(config).sess
+    assert sess.get_providers() == ['CPUExecutionProvider']
+
+
+def test_tensorrt_engine_cache_is_not_reused_for_a_changed_model(tmp_path):
+    # onnxruntime would silently run a stale engine, e.g. after the model was downloaded again.
+    model = tmp_path / 'model.onnx'
+    model.write_bytes(b'first')
+    first = inference_module._engine_cache_dir(str(model))
+    assert inference_module._engine_cache_dir(str(model)) == first
+    model.write_bytes(b'second version')
+    assert inference_module._engine_cache_dir(str(model)) != first
+
+
 @pytest.mark.parametrize('model_type', ['dino', 'faster_rcnn'])
 def test_full_detection_pipeline(model_type):
     # Mirrors mlgidBASE's _detect_test_dino/_detect_test_faster: default config,

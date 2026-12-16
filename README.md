@@ -106,3 +106,26 @@ pip install onnxruntime
 ```
 
 To use CUDA for preprocessing, use the install instructions for GPU support.
+
+### Faster inference with TensorRT (NVIDIA, dino models)
+
+Install the TensorRT 10 libraries and switch the option on:
+
+```
+pip install "tensorrt-cu12-libs==10.14.1.48.post1" --extra-index-url https://pypi.nvidia.com
+```
+```yaml
+MODEL:
+  TENSORRT: True
+```
+
+The dino models then run through TensorRT in half precision. Measured on an RTX 5070 (onnxruntime-gpu 1.26.0):
+about 24 ms instead of 270 ms per model call, about 1.4 GB instead of 5.8 GB GPU memory for one model, and an AP
+that is lower by about 0.005 on the organic test set (single model and ensemble).
+
+- The first start compiles an engine for each model, which takes a minute or more. It is cached in
+  `~/.local/share/mlgiddetect/trt_cache` (about 0.6 GB per model) and rebuilt when the model file, onnxruntime
+  or the TensorRT package changes. Old folders are not deleted automatically. After upgrading a system-wide
+  TensorRT installation or changing the GPU, delete the cache by hand.
+- If TensorRT cannot be used, a warning is logged and inference runs on CUDA as before.
+- faster_rcnn always uses CUDA.
