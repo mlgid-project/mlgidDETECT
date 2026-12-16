@@ -6,6 +6,8 @@ import onnxruntime as rt
 from mlgiddetect.utils import path_utils
 from mlgiddetect.dataloader import ImageContainer
 from mlgiddetect.geometry import WindowedResults
+from mlgiddetect.inference import dino_graph
+from mlgiddetect.inference.tensorrt_dino import TensorRTSession
 
 def _cuda_driver_usable():
     """The onnxruntime-gpu wheel always lists CUDAExecutionProvider in
@@ -23,8 +25,31 @@ def _cuda_driver_usable():
             count.value > 0)
 
 
+def _tensorrt_session(model_path, skip_blocks):
+    """The TensorRT session, or None if it cannot be set up on this machine."""
+    try:
+        return TensorRTSession(model_path, skip_blocks)
+    except ImportError as e:
+        logging.warning('MODEL.TENSORRT: %s. Using ONNX Runtime instead. See the README section on TensorRT '
+                        'for the packages that are needed.', e)
+    except Exception:
+        logging.warning('MODEL.TENSORRT could not be set up, using ONNX Runtime instead.', exc_info=True)
+    return None
+
+
+def _model_without_blocks(model_path):
+    """The model without the skipped backbone blocks, serialized for ONNX Runtime; the file path if that fails."""
+    try:
+        import onnx
+        return dino_graph.skip_backbone_blocks(onnx.load(model_path)).SerializeToString()
+    except (ImportError, ValueError) as e:
+        logging.warning('MODEL.SKIP_BLOCKS: %s. Running the full model.', e)
+        return model_path
+
+
 class Inference:
-    def __init__(self, config, model_path=None):
+    def __init__(self, config, model_path=None, skip_blocks=None):
+        """skip_blocks: overrides MODEL.SKIP_BLOCKS for this model."""
         self.config = config
         if model_path is None:
             model_path = path_utils.get_model_path(config)
@@ -53,10 +78,29 @@ class Inference:
         preferred_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if use_gpu \
             else ["CPUExecutionProvider"]
 
-        if preferred_providers[0] == 'CUDAExecutionProvider':
+        if use_gpu:
             logging.info("Using the GPU for inference")
             sess_options.intra_op_num_threads = 1
-        self.sess = rt.InferenceSession(model_path, providers=preferred_providers, sess_options=sess_options)
+
+        if skip_blocks is None:
+            skip_blocks = getattr(config, 'MODEL_SKIP_BLOCKS', False)
+        if skip_blocks and config.MODEL_TYPE != 'dino':
+            logging.warning('MODEL.SKIP_BLOCKS is only supported for dino models, ignoring it.')
+            skip_blocks = False
+
+        if getattr(config, 'MODEL_TENSORRT', False):
+            if config.MODEL_TYPE != 'dino':
+                logging.warning('MODEL.TENSORRT is only supported for dino models, ignoring it.')
+            elif not use_gpu:
+                logging.warning('MODEL.TENSORRT needs a usable GPU, using the CPU.')
+            else:
+                self.sess = _tensorrt_session(model_path, skip_blocks)
+                if self.sess is not None:
+                    logging.info('Using TensorRT (FP16)%s', ' without 14 backbone blocks' if skip_blocks else '')
+                    return
+
+        model = _model_without_blocks(model_path) if skip_blocks else model_path
+        self.sess = rt.InferenceSession(model, providers=preferred_providers, sess_options=sess_options)
 
     def infer(self, img_container: ImageContainer, use_raw=False):
         """Run the model. For an image run in several 90 degree windows (converted_polar_image has
@@ -118,5 +162,6 @@ def load_sessions(config):
                             'running ONNX_BASE alone.')
             return [Inference(config, model_path=base)]
         ensemble = _resolve_onnx(config, config.MODEL_ONNX_ENSEMBLE)
-        return [Inference(config, model_path=base), Inference(config, model_path=ensemble)]
+        #block skipping was chosen for the base model; it costs the ssl_pretrain model much more AP
+        return [Inference(config, model_path=base), Inference(config, model_path=ensemble, skip_blocks=False)]
     return [Inference(config, model_path=base)]

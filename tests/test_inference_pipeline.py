@@ -13,6 +13,7 @@ import pytest
 from mlgiddetect.configuration import Config
 from mlgiddetect.inference import Inference
 from mlgiddetect.inference import inference as inference_module
+from mlgiddetect.inference import dino_graph, tensorrt_dino
 from mlgiddetect.preprocessing import standard_preprocessing
 from mlgiddetect.postprocessing import standard_postprocessing
 from mlgiddetect.dataloader import load_img_from_disk
@@ -54,6 +55,72 @@ def test_provider_selection_matches_environment():
         assert 'CPUExecutionProvider' in sess.get_providers()
     else:
         assert sess.get_providers() == ['CPUExecutionProvider']
+
+
+def test_tensorrt_unavailable_falls_back(monkeypatch):
+    def missing(*args):
+        raise ImportError('No module named tensorrt')
+    monkeypatch.setattr(inference_module, 'TensorRTSession', missing)
+    assert inference_module._tensorrt_session('model.onnx', False) is None
+
+
+def test_tensorrt_flag_is_ignored_on_cpu():
+    config = Config()
+    config.MODEL_FORCE_CPU = True
+    config.MODEL_TENSORRT = True
+    sess = Inference(config).sess
+    assert sess.get_providers() == ['CPUExecutionProvider']
+
+
+def test_tensorrt_engine_cache_is_not_reused_for_a_changed_model_or_setting(tmp_path):
+    model = tmp_path / 'model.onnx'
+    model.write_bytes(b'first')
+    path = lambda skip: tensorrt_dino.engine_path(str(model), skip, '10.14.1', 'some GPU')
+    first = path(False)
+    assert path(False) == first
+    assert path(True) != first
+    model.write_bytes(b'second version')
+    assert path(False) != first
+
+
+def _backbone_and_encoder_model():
+    """A tiny graph with the node names of the dino export that the graph edits rely on."""
+    onnx = pytest.importorskip('onnx')
+    from onnx import helper
+    nodes, tensor = [], 'images'
+    for i in range(18):
+        name = f'/model/backbone/backbone.0/layers.2/blocks.{i}/Add_1'
+        nodes.append(helper.make_node('Relu', [tensor], [f'block{i}'], name=name))
+        tensor = f'block{i}'
+    for i in range(6):
+        prefix = f'/model/transformer/encoder/layers.{i}/self_attn'
+        for part in ('Reshape', 'Add', 'Reshape_3', 'Transpose_9', 'output_proj/MatMul'):
+            source = [f'{prefix}/Transpose_9_out'] if part == 'output_proj/MatMul' else [tensor]
+            nodes.append(helper.make_node('Relu', source, [f'{prefix}/{part}_out'], name=f'{prefix}/{part}'))
+        tensor = f'{prefix}/output_proj/MatMul_out'
+    value = lambda name: helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1])
+    return helper.make_model(helper.make_graph(nodes, 'g', [value('images')], [value(tensor)]))
+
+
+def test_skip_backbone_blocks():
+    model = dino_graph.skip_backbone_blocks(_backbone_and_encoder_model())
+    kept = [node for node in model.graph.node if '/layers.2/blocks.' in node.name]
+    assert [int(node.name.split('blocks.')[1].split('/')[0]) for node in kept] == list(dino_graph.KEPT_BLOCKS)
+    assert [node.input[0] for node in kept] == ['images', 'block0', 'block5', 'block10']
+
+
+def test_use_plugin_attention():
+    model = dino_graph.use_plugin_attention(_backbone_and_encoder_model())
+    names = [node.name for node in model.graph.node]
+    assert sum(node.op_type == 'MSDA' for node in model.graph.node) == 6
+    assert not any(name.endswith('Transpose_9') for name in names)
+
+
+def test_graph_edits_reject_an_unknown_model():
+    onnx = pytest.importorskip('onnx')
+    for edit in (dino_graph.skip_backbone_blocks, dino_graph.use_plugin_attention):
+        with pytest.raises(ValueError):
+            edit(onnx.ModelProto())
 
 
 @pytest.mark.parametrize('model_type', ['dino', 'faster_rcnn'])
