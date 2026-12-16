@@ -23,9 +23,12 @@ class Config:
         self.MODEL_TYPE = 'dino'
         #If True, force model inference to be performed using the CPU 
         self.MODEL_FORCE_CPU = False
-        #If True, run dino models with TensorRT in half precision (NVIDIA GPUs only, needs the TensorRT 10 libraries).
-        #Much faster and uses less GPU memory; falls back to the CUDA provider if TensorRT is not available.
+        #If True, run dino models with TensorRT in half precision (NVIDIA GPUs only). Much faster with practically
+        #the same detections; falls back to ONNX Runtime if TensorRT cannot be used.
         self.MODEL_TENSORRT = False
+        #If True, skip 14 of the 18 blocks of the third backbone stage (dino only). Faster still, but changes the
+        #detections. Not applied to the second model of the ensemble.
+        self.MODEL_SKIP_BLOCKS = False
         #if True: activate detection-level ensemble (dino only): fuse ONNX_BASE + ONNX_ENSEMBLE.
         self.MODEL_ENSEMBLE_ENABLED = False
         #'base' -> the model mlgidDETECT downloads automatically for MODEL_TYPE; or a path to an .onnx file.

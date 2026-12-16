@@ -1,13 +1,12 @@
 import os
 import sys
-import hashlib
 import logging
-from importlib import metadata
-from pathlib import Path
 import numpy as np
 import onnxruntime as rt
 from mlgiddetect.utils import path_utils
 from mlgiddetect.dataloader import ImageContainer
+from mlgiddetect.inference import dino_graph
+from mlgiddetect.inference.tensorrt_dino import TensorRTSession
 
 def _cuda_driver_usable():
     """The onnxruntime-gpu wheel always lists CUDAExecutionProvider in
@@ -25,46 +24,31 @@ def _cuda_driver_usable():
             count.value > 0)
 
 
-def _engine_cache_dir(model_path):
-    """Folder for the compiled TensorRT engine of one model.
-
-    ONNX Runtime re-uses a cached engine without noticing that the model or the libraries changed,
-    so the folder name contains the model file (path, size, mtime) and both library versions."""
-    stat = os.stat(model_path)
+def _tensorrt_session(model_path, skip_blocks):
+    """The TensorRT session, or None if it cannot be set up on this machine."""
     try:
-        trt_version = metadata.version('tensorrt-cu12-libs')
-    except metadata.PackageNotFoundError:
-        trt_version = 'system'
-    key = f'{os.path.abspath(model_path)}|{stat.st_size}|{stat.st_mtime_ns}|{rt.__version__}|{trt_version}'
-    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
-    return path_utils.get_data_dir() / 'trt_cache' / f'{Path(model_path).stem}-{digest}'
+        return TensorRTSession(model_path, skip_blocks)
+    except ImportError as e:
+        logging.warning('MODEL.TENSORRT: %s. Using ONNX Runtime instead. See the README section on TensorRT '
+                        'for the packages that are needed.', e)
+    except Exception:
+        logging.warning('MODEL.TENSORRT could not be set up, using ONNX Runtime instead.', exc_info=True)
+    return None
 
 
-def _tensorrt_provider(model_path):
-    """The TensorRT (FP16) provider entry, or None if TensorRT cannot be used on this machine."""
-    if 'TensorrtExecutionProvider' not in rt.get_available_providers():
-        logging.warning('MODEL.TENSORRT: this onnxruntime build has no TensorRT provider, using CUDA.')
-        return None
+def _model_without_blocks(model_path):
+    """The model without the skipped backbone blocks, serialized for ONNX Runtime; the file path if that fails."""
     try:
-        import tensorrt_libs  # noqa: F401  (pip package; importing it loads the TensorRT libraries)
-    except ImportError:
-        pass  # a system-wide TensorRT installation works as well
-    import ctypes
-    try:
-        ctypes.CDLL('nvinfer_10.dll' if sys.platform == 'win32' else 'libnvinfer.so.10')
-    except OSError:
-        logging.warning('MODEL.TENSORRT: the TensorRT 10 libraries were not found, using CUDA. Install them with\n'
-                        '  pip install "tensorrt-cu12-libs>=10.9,<11" --extra-index-url https://pypi.nvidia.com')
-        return None
-    cache_dir = _engine_cache_dir(model_path)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return ('TensorrtExecutionProvider', {'trt_fp16_enable': 'True',
-                                          'trt_engine_cache_enable': 'True',
-                                          'trt_engine_cache_path': str(cache_dir)})
+        import onnx
+        return dino_graph.skip_backbone_blocks(onnx.load(model_path)).SerializeToString()
+    except (ImportError, ValueError) as e:
+        logging.warning('MODEL.SKIP_BLOCKS: %s. Running the full model.', e)
+        return model_path
 
 
 class Inference:
-    def __init__(self, config, model_path=None):
+    def __init__(self, config, model_path=None, skip_blocks=None):
+        """skip_blocks: overrides MODEL.SKIP_BLOCKS for this model."""
         self.config = config
         if model_path is None:
             model_path = path_utils.get_model_path(config)
@@ -97,21 +81,25 @@ class Inference:
             logging.info("Using the GPU for inference")
             sess_options.intra_op_num_threads = 1
 
-        tensorrt = None
+        if skip_blocks is None:
+            skip_blocks = getattr(config, 'MODEL_SKIP_BLOCKS', False)
+        if skip_blocks and config.MODEL_TYPE != 'dino':
+            logging.warning('MODEL.SKIP_BLOCKS is only supported for dino models, ignoring it.')
+            skip_blocks = False
+
         if getattr(config, 'MODEL_TENSORRT', False):
             if config.MODEL_TYPE != 'dino':
                 logging.warning('MODEL.TENSORRT is only supported for dino models, ignoring it.')
-            elif use_gpu:
-                tensorrt = _tensorrt_provider(model_path)
-            else:
+            elif not use_gpu:
                 logging.warning('MODEL.TENSORRT needs a usable GPU, using the CPU.')
-        if tensorrt:
-            preferred_providers.insert(0, tensorrt)
-            logging.info('Using TensorRT (FP16). The first start builds the engine, which can take a few minutes.')
+            else:
+                self.sess = _tensorrt_session(model_path, skip_blocks)
+                if self.sess is not None:
+                    logging.info('Using TensorRT (FP16)%s', ' without 14 backbone blocks' if skip_blocks else '')
+                    return
 
-        self.sess = rt.InferenceSession(model_path, providers=preferred_providers, sess_options=sess_options)
-        if tensorrt and self.sess.get_providers()[0] != 'TensorrtExecutionProvider':
-            logging.warning('TensorRT could not be initialised, running on %s instead.', self.sess.get_providers()[0])
+        model = _model_without_blocks(model_path) if skip_blocks else model_path
+        self.sess = rt.InferenceSession(model, providers=preferred_providers, sess_options=sess_options)
 
     def infer(self, img_container: ImageContainer, use_raw=False):
         # Run inference with ONNX Runtime
@@ -166,5 +154,6 @@ def load_sessions(config):
                             'running ONNX_BASE alone.')
             return [Inference(config, model_path=base)]
         ensemble = _resolve_onnx(config, config.MODEL_ONNX_ENSEMBLE)
-        return [Inference(config, model_path=base), Inference(config, model_path=ensemble)]
+        #block skipping was chosen for the base model; it costs the ssl_pretrain model much more AP
+        return [Inference(config, model_path=base), Inference(config, model_path=ensemble, skip_blocks=False)]
     return [Inference(config, model_path=base)]

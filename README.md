@@ -107,25 +107,39 @@ pip install onnxruntime
 
 To use CUDA for preprocessing, use the install instructions for GPU support.
 
-### Faster inference with TensorRT (NVIDIA, dino models)
+### Faster inference for dino models (NVIDIA)
 
-Install the TensorRT 10 libraries and switch the option on:
+Two independent settings, both off by default:
 
-```
-pip install "tensorrt-cu12-libs==10.14.1.48.post1" --extra-index-url https://pypi.nvidia.com
-```
 ```yaml
 MODEL:
-  TENSORRT: True
+  TENSORRT: True        # run through TensorRT in half precision, practically the same detections
+  SKIP_BLOCKS: True     # skip 14 of the 18 blocks of the third backbone stage, changes the detections
 ```
 
-The dino models then run through TensorRT in half precision. Measured on an RTX 5070 (onnxruntime-gpu 1.26.0):
-about 24 ms instead of 270 ms per model call, about 1.4 GB instead of 5.8 GB GPU memory for one model, and an AP
-that is lower by about 0.005 on the organic test set (single model and ensemble).
+Measured on an RTX 5070, one model, per model call. AP on the two labelled test sets (organic, 41 images):
 
-- The first start compiles an engine for each model, which takes a minute or more. It is cached in
-  `~/.local/share/mlgiddetect/trt_cache` (about 0.6 GB per model) and rebuilt when the model file, onnxruntime
-  or the TensorRT package changes. Old folders are not deleted automatically. After upgrading a system-wide
-  TensorRT installation or changing the GPU, delete the cache by hand.
-- If TensorRT cannot be used, a warning is logged and inference runs on CUDA as before.
-- faster_rcnn always uses CUDA.
+| TENSORRT | SKIP_BLOCKS | time   | AP            |
+|----------|-------------|--------|---------------|
+| False    | False       | 262 ms | 0.552 / 0.759 |
+| True     | False       | 18 ms  | 0.548 / 0.764 |
+| True     | True        | 12 ms  | 0.541 / 0.756 |
+| False    | True        | 160 ms | 0.538 / 0.760 |
+
+The blocks to skip were chosen on these test sets, so check `SKIP_BLOCKS` on your own data. It is not applied to the
+second model of the ensemble, because `ssl_pretrain` loses much more AP without them.
+Ensemble AP: 0.603 / 0.779 with both off, 0.597 / 0.772 with `TENSORRT`, 0.595 / 0.766 with both on.
+
+`SKIP_BLOCKS` needs `pip install onnx`. `TENSORRT` needs onnx, cupy and TensorRT with its Python bindings
+(tested with 10.14.1):
+
+```
+pip install onnx cupy-cuda12x
+pip install "tensorrt-cu12-libs==10.14.1.48.post1" "tensorrt-cu12-bindings==10.14.1.48.post1" --extra-index-url https://pypi.nvidia.com
+```
+
+- With `TENSORRT`, the first start compiles an engine for each model, which takes about a minute. It is cached in
+  `~/.local/share/mlgiddetect/trt_cache` (about 0.3 to 0.6 GB per model) and rebuilt when the model file,
+  `SKIP_BLOCKS`, TensorRT, the GPU or the code that builds it changes. Old folders are not deleted automatically.
+- If TensorRT cannot be used, a warning is logged and the model runs through ONNX Runtime.
+- faster_rcnn ignores both settings.
