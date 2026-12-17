@@ -184,7 +184,7 @@ Two independent settings, both off by default:
 ```yaml
 MODEL:
   TENSORRT: True        # run through TensorRT in half precision, practically the same detections
-  SKIP_BLOCKS: True     # skip 14 of the 18 blocks of the third backbone stage, changes the detections
+  SKIP_BLOCKS: True     # skip backbone blocks, changes the detections
 ```
 
 Measured on an RTX 5070 with the `.[gpu]` installation, one model, per model call. AP on the two labelled test sets
@@ -195,6 +195,11 @@ Measured on an RTX 5070 with the `.[gpu]` installation, one model, per model cal
 | False    | False       | about 135 ms | 0.552 / 0.759 |
 | True     | False       | 19 ms       | 0.550 / 0.764 |
 | True     | True        | 13 ms       | 0.540 / 0.756 |
+
+`SKIP_BLOCKS` picks the blocks for the backbone of the model: 14 of the 18 blocks of the third stage for the Swin-L
+models (the table above), 8 of the 32 blocks for the DINOv3 ViT-H+ flagship models. On the flagship models it takes
+TensorRT from about 50 ms to 39 ms per model call, with AP 0.683 / 0.765 to 0.674 / 0.770 (old box ratio) and
+0.624 / 0.786 to 0.623 / 0.795 (new box ratio). Models with another backbone run in full, with a warning.
 
 The blocks to skip were chosen on these test sets, so check `SKIP_BLOCKS` on your own data. It is not applied to the
 second model of the ensemble, because `ssl_pretrain` loses much more AP without them.

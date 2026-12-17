@@ -116,6 +116,34 @@ def test_use_plugin_attention():
     assert not any(name.endswith('Transpose_9') for name in names)
 
 
+def _vit_model(num_blocks, also_read=None):
+    onnx = pytest.importorskip('onnx')
+    from onnx import helper
+    value = lambda name: helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1])
+    nodes, last = [], 'x'
+    for i in range(num_blocks):
+        nodes.append(helper.make_node('Relu', [last], [f'out{i}'], name=f'{dino_graph._VIT}{i}/Add_1'))
+        last = f'out{i}'
+    outputs = [value(last)]
+    if also_read is not None:
+        nodes.append(helper.make_node('Relu', [f'out{also_read}'], ['tap'], name='/model/neck'))
+        outputs.append(value('tap'))
+    return helper.make_model(helper.make_graph(nodes, 'g', [value('x')], outputs))
+
+
+def test_skip_backbone_blocks_of_the_flagship_models():
+    model = dino_graph.skip_backbone_blocks(_vit_model(32, also_read=23))
+    kept = [int(n.name.split('blocks.')[1].split('/')[0]) for n in model.graph.node if 'blocks.' in n.name]
+    assert kept == [i for i in range(32) if i not in dino_graph.VIT_SKIPPED_BLOCKS]
+
+
+@pytest.mark.parametrize('arguments', [(24,), (40,), (32, 25)])
+def test_skip_backbone_blocks_leaves_other_vits_alone(arguments):
+    """another depth, or a detector that reads one of the blocks that would be skipped"""
+    with pytest.raises(dino_graph.NoSkippableBlocks):
+        dino_graph.skip_backbone_blocks(_vit_model(*arguments))
+
+
 def test_removing_unused_nodes_keeps_what_subgraphs_read():
     onnx = pytest.importorskip('onnx')
     from onnx import helper

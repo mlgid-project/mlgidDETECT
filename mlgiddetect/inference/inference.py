@@ -41,13 +41,15 @@ def _tensorrt_session(model_path, skip_blocks):
     return None
 
 
-def _model_without_blocks(model_path):
+def _model_without_blocks(model_path, sess_options):
     """The model without the skipped backbone blocks, serialized for ONNX Runtime; the file path if that fails."""
     try:
         import onnx
-        #weights in separate files are only read once it is clear that blocks can be skipped
         model = dino_graph.skip_backbone_blocks(onnx.load(model_path, load_external_data=False))
-        onnx.load_external_data_for_model(model, os.path.dirname(os.path.abspath(model_path)))
+        #weights in separate files stay there (together they can exceed the 2 GB limit of a serialized model);
+        #ONNX Runtime is told to read them from the folder of the model
+        sess_options.add_session_config_entry('session.model_external_initializers_file_folder_path',
+                                              os.path.dirname(os.path.abspath(model_path)))
         return model.SerializeToString()
     except (ImportError, ValueError) as e:
         logging.warning('MODEL.SKIP_BLOCKS: %s. Running the full model.', e)
@@ -103,11 +105,19 @@ class Inference:
             else:
                 self.sess = _tensorrt_session(model_path, skip_blocks)
                 if self.sess is not None:
-                    logging.info('Using TensorRT (FP16)%s', ' without 14 backbone blocks' if self.sess.skips_blocks else '')
+                    logging.info('Using TensorRT (FP16)%s', ' with backbone blocks skipped' if self.sess.skips_blocks else '')
                     return
 
-        model = _model_without_blocks(model_path) if skip_blocks else model_path
-        self.sess = rt.InferenceSession(model, providers=preferred_providers, sess_options=sess_options)
+        model = _model_without_blocks(model_path, sess_options) if skip_blocks else model_path
+        try:
+            self.sess = rt.InferenceSession(model, providers=preferred_providers, sess_options=sess_options)
+        except Exception:
+            if model is model_path:
+                raise
+            #old ONNX Runtime versions cannot find separate weight files of an edited model
+            logging.warning('MODEL.SKIP_BLOCKS: ONNX Runtime could not load the reduced model. Running the full model.',
+                            exc_info=True)
+            self.sess = rt.InferenceSession(model_path, providers=preferred_providers, sess_options=sess_options)
         if use_gpu and 'CUDAExecutionProvider' not in self.sess.get_providers():
             logging.warning('A GPU was found but ONNX Runtime could not use it (are the CUDA 12 libraries missing?). '
                             'Running on the CPU. See the GPU installation in the README.')

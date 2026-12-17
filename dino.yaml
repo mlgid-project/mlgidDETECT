@@ -7,7 +7,7 @@ MODEL:
   REDOWNLOAD: False             #redownload the model for each run
   FORCE_CPU: False              #force inference on CPU
   TENSORRT: False               #TensorRT half precision, much faster, same detections (NVIDIA only), see README
-  SKIP_BLOCKS: False            #dino only: skip 14 backbone blocks, faster but changes the detections, see README
+  SKIP_BLOCKS: False            #dino only: skip backbone blocks, faster but changes the detections, see README
   ENSEMBLE_ENABLED: True       #dino only: fuse ONNX_BASE + ONNX_ENSEMBLE (detection-level)
   ONNX_ENSEMBLE: ssl_pretrain   #second model, used only when ENSEMBLE_ENABLED True; 'ssl_pretrain' = auto-downloaded SSL model, or a path to an .onnx
 

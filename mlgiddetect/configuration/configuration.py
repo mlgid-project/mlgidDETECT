@@ -26,8 +26,8 @@ class Config:
         #If True, run dino models with TensorRT in half precision (NVIDIA GPUs only). Much faster with practically
         #the same detections; falls back to ONNX Runtime if TensorRT cannot be used.
         self.MODEL_TENSORRT = False
-        #If True, skip 14 of the 18 blocks of the third backbone stage (dino only). Faster still, but changes the
-        #detections. Not applied to the second model of the ensemble.
+        #If True, skip backbone blocks (dino only): 14 of the 18 blocks of the third stage of the Swin-L models, 8 of
+        #the 32 blocks of the ViT-H+ flagship models. Faster still, but changes the detections. Not applied to the second model of the ensemble.
         self.MODEL_SKIP_BLOCKS = False
         #if True: activate detection-level ensemble (dino only): fuse ONNX_BASE + ONNX_ENSEMBLE.
         self.MODEL_ENSEMBLE_ENABLED = False

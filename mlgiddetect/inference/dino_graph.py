@@ -8,8 +8,13 @@ PLUGIN_DOMAIN = 'giwaxs'
 
 
 class NoSkippableBlocks(ValueError):
-    """The model has another backbone than the Swin-L that the block skipping was made for."""
+    """The model has another backbone than the ones the block skipping was made for."""
 
+#the DINOv3 ViT-H+ backbone of the flagship models; the detector reads blocks 15, 23 and 31. Late blocks only:
+#skipping early ones destroys the detections
+_VIT = '/model/backbone/backbone.0/body/blocks.'
+_VIT_NUM_BLOCKS = 32
+VIT_SKIPPED_BLOCKS = (22, 24, 25, 26, 27, 28, 29, 30)
 _STAGE = '/model/backbone/backbone.0/layers.2/blocks.'
 _NUM_BLOCKS = 18
 _ENCODER = '/model/transformer/encoder/layers.{}/self_attn'
@@ -48,18 +53,32 @@ def _remove_unused(graph, nodes):
     del graph.value_info[:]
 
 
+def _skippable_blocks(graph, nodes):
+    """The node name prefix of the backbone blocks and the numbers of the blocks to skip."""
+    if all(f'{_STAGE}{i}/Add_1' in nodes for i in range(_NUM_BLOCKS)):
+        return _STAGE, [i for i in range(_NUM_BLOCKS) if i not in KEPT_BLOCKS]
+    present = [f'{_VIT}{i}/Add_1' in nodes for i in range(_VIT_NUM_BLOCKS + 1)]
+    if all(present[:-1]) and not present[-1]:
+        #a model whose detector reads one of these blocks must not lose it
+        for i in VIT_SKIPPED_BLOCKS:
+            output = nodes[f'{_VIT}{i}/Add_1'].output[0]
+            if any(output in node.input and not node.name.startswith(f'{_VIT}{i + 1}/') for node in graph.node):
+                raise NoSkippableBlocks(f'the detector of this model reads backbone block {i}, which would be skipped')
+        return _VIT, VIT_SKIPPED_BLOCKS
+    raise NoSkippableBlocks('this model has no backbone that blocks can be skipped in (Swin-L or ViT-H+)')
+
+
 def skip_backbone_blocks(model):
-    """Skip 14 of the 18 blocks of the third backbone stage, in place. This changes the detections."""
+    """Skip backbone blocks, in place: 14 of the 18 blocks of the third stage of a Swin-L backbone, or 8 of the
+    32 blocks of a ViT-H+ backbone. This changes the detections."""
     graph = model.graph
     nodes = {node.name: node for node in graph.node}
-    if any(f'{_STAGE}{i}/Add_1' not in nodes for i in range(_NUM_BLOCKS)):
-        raise NoSkippableBlocks('this model does not have the Swin-L backbone that blocks can be skipped in')
+    prefix, skipped = _skippable_blocks(graph, nodes)
     #whoever read the output of a skipped block reads its input instead
     replaced = {}
-    for i in range(_NUM_BLOCKS):
-        if i not in KEPT_BLOCKS:
-            block_input = _output_of(nodes, f'{_STAGE}{i - 1}/Add_1')
-            replaced[_output_of(nodes, f'{_STAGE}{i}/Add_1')] = replaced.get(block_input, block_input)
+    for i in skipped:
+        block_input = _output_of(nodes, f'{prefix}{i - 1}/Add_1')
+        replaced[_output_of(nodes, f'{prefix}{i}/Add_1')] = replaced.get(block_input, block_input)
     for node in graph.node:
         for k, name in enumerate(node.input):
             if name in replaced:
