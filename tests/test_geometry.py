@@ -9,6 +9,8 @@ import pytest
 import torch
 
 from mlgiddetect.configuration import Config
+from mlgiddetect.preprocessing.contrast_correction import contrast_correction
+from mlgiddetect.preprocessing.geometry import _polar_maps
 from mlgiddetect.geometry import PolarGeometry, stitch_windows
 from mlgiddetect.preprocessing import standard_preprocessing
 from mlgiddetect.preprocessing.geometry import calc_polar_image
@@ -409,3 +411,24 @@ def test_ensemble_keeps_different_peaks():
     assert len(_fuse([[100, 50, 103, 70], [100, 75, 103, 95]], [0.9, 0.8], [0, 1])[0]) == 2
     #a ring and a segment at the same place
     assert len(_fuse([[100, 0, 103, 400], [100, 190, 103, 210]], [0.9, 0.8], [0, 1], labels=[1, 0])[0]) == 2
+
+
+def test_contrast_correction_keeps_pixels_without_data_at_zero():
+    img = np.linspace(1., 100., 400, dtype=np.float32).reshape(20, 20)
+    img[:5] = 0
+    img[5:7] = np.nan
+    out, mask = contrast_correction(Config(), img)
+    assert out.dtype == np.float32 and mask[7:].all() and not mask[:7].any()
+    assert (out[~mask] == 0).all() and out[mask].min() >= 0 and out[mask].max() == 1
+    #the input comes back clipped (it is returned as the raw polar image)
+    assert img[mask].min() > 1. + 1 and img[mask].max() < 100.
+
+
+def test_polar_grid_is_computed_once_per_geometry():
+    config = Config()
+    config.GEO_RECIPROCAL_SHAPE = [200, 200]
+    plain = PolarGeometry.from_config(config)
+    config.ROI_ANGLE_RANGE = [20, 60]
+    region = PolarGeometry.from_config(config)
+    assert _polar_maps(plain)[0] is _polar_maps(PolarGeometry.from_config(Config(), img_shape=(200, 200)))[0]
+    assert not np.array_equal(_polar_maps(plain)[0], _polar_maps(region)[0])

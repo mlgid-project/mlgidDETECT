@@ -1,5 +1,6 @@
 import sys
 import logging
+import functools
 from typing import Tuple
 import numpy as np
 import cv2
@@ -72,6 +73,15 @@ def _get_quazipolar_grid(config, beam_center: Tuple[float, float] = DEFAULT_BEAM
     return polar_yy, polar_zz
 
 
+@functools.lru_cache(maxsize=MAX_GRID_CACHE_SIZE)
+def _polar_maps(geometry: PolarGeometry):
+    """``geometry.polar_grid()`` as float32 maps. Computed once per geometry, i.e. once for all images of a size."""
+    maps = tuple(m.astype(np.float32) for m in geometry.polar_grid())
+    for m in maps:
+        m.setflags(write=False)     #shared between calls
+    return maps
+
+
 def _get_polar_grid(config, geometry: PolarGeometry):
     """Sampling maps (x, z) in reciprocal-image pixels for the fixed polar canvas of ``geometry``.
 
@@ -79,7 +89,7 @@ def _get_polar_grid(config, geometry: PolarGeometry):
     phi = 0 ... 90 (or 180) degrees and r = 0 ... q_max, independent of the data. Pixels outside the
     image are sampled as 0 by cv2.remap.
     """
-    polar_xx, polar_zz = geometry.polar_grid()
+    polar_xx, polar_zz = _polar_maps(geometry)
 
     if config.PREPROCESSING_CUDA:
         polar_xx = cv_cuda_gpumat_from_cp_array(cp.asarray(polar_xx, dtype=cp.float32))
@@ -96,9 +106,9 @@ def _calc_polar_img(config, img: np.ndarray, yy: np.ndarray, zz: np.ndarray, alg
                             zz,
                             interpolation=algorithm)
         else:
-            return cv2.remap(img.astype(np.float32),
-                yy.astype(np.float32),
-                zz.astype(np.float32),
+            return cv2.remap(img.astype(np.float32, copy=False),
+                yy.astype(np.float32, copy=False),
+                zz.astype(np.float32, copy=False),
                 interpolation=algorithm)
 
     except cv2.error:

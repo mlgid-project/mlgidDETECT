@@ -54,6 +54,13 @@ def _contrast_correction(
         histogram_equalization: bool = True,
         perform_clipping = True,
 ):
+    """Clipping, log and histogram equalization of the pixels that hold data (not zero, not NaN); all others
+    become 0. Returns the result and the mask of the data pixels.
+
+    The data pixels are worked on as one vector, which is much faster than picking them out of the image again in
+    every step. ``img`` itself is changed by the steps before the first one that makes a new array: by the
+    clipping, and without LOG also by the normalization.
+    """
 
     if config: 
         log = config.PREPROCESSING_LOG
@@ -67,34 +74,44 @@ def _contrast_correction(
         xp = np
 
     mask = ~xp.isnan(img) & (img != 0)
+    data = xp.flatnonzero(mask)
+    values = xp.take(img, data)
 
     if perform_clipping:
-        upper_clip_percentile = config.PREPROCESSING_HIGHERCLIPPINGPERCENTILE
-        lower_clip_percentile = config.PREPROCESSING_LOWERCLIPPINGPERCENTILE
-        upper_clip_limit = xp.percentile(img[mask], upper_clip_percentile)
-        lower_clip_limit = xp.percentile(img[mask], lower_clip_percentile)
-        img[mask] = np.clip(img[mask], lower_clip_limit, upper_clip_limit)
+        #finding a percentile is the most expensive step here: both reorder one scratch copy, so the second is quick
+        scratch = values.copy()
+        lower_clip_limit, upper_clip_limit = [
+            xp.percentile(scratch, percentile, overwrite_input=True)
+            for percentile in (config.PREPROCESSING_LOWERCLIPPINGPERCENTILE, config.PREPROCESSING_HIGHERCLIPPINGPERCENTILE)]
+        values = xp.clip(values, lower_clip_limit, upper_clip_limit).astype(img.dtype, copy=False)
+        xp.put(img, data, values)
 
     if log:
-        img = xp.log10(np.abs(img) + 1e-7)
-        img[mask] =  normalize(img, mask)
+        values = xp.log10(xp.abs(values) + 1e-7)
+        values = normalize(values, ...)     #... = all of them
 
     if histogram_equalization:
-        img[mask] = normalize(img, mask)
-        img = img *255
-        hist_input = img[mask]
+        values = normalize(values, ...)
+        if not log:
+            xp.put(img, data, values.astype(img.dtype, copy=False))
+            values = xp.take(img, data)
+        values = values * 255
+        hist_input = values
         if config.PREPROCESSING_CUDA:
             hist_input = cp.asnumpy(hist_input)
         equalized = cv2.equalizeHist(hist_input.astype(np.uint8).reshape(-1, 1)).ravel()
         if config.PREPROCESSING_CUDA:
             equalized = cp.asarray(equalized)
-        img[mask] = equalized
-        img = img /255
-        img = img.astype(np.float32)
+        values = (equalized.astype(values.dtype) / 255).astype(np.float32)
 
-    img[~mask] = 0
+    if log or histogram_equalization:
+        result = xp.zeros(img.shape, values.dtype)
+        xp.put(result, data, values)
+    else:
+        result = img
+        result[~mask] = 0
 
-    return img, mask
+    return result, mask
 
 def contrast_correction(config, raw_polar_img: np.array):
     return _contrast_correction(config, raw_polar_img)
