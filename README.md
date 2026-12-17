@@ -64,6 +64,14 @@ This environment mixes CUDA libraries from conda with ones from the system, whic
 
 ## Usage
 
+The installed `mlgiddetect` command and `python main.py` in a checkout take the same arguments. Without
+`--config_file`, `python main.py` uses the `dino.yaml` next to it and `mlgiddetect` the built-in settings. A dataset or
+image named on the command line wins over the one in the config file.
+
+```bash
+mlgiddetect --image_path=my_image.tif --output_folder=./outputs
+```
+
 ### With a PyGIDDataset
 
 ```python main.py --input_dataset=/home/testuser/dataset.h5```
