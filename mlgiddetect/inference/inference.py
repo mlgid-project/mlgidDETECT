@@ -5,7 +5,7 @@ import numpy as np
 import onnxruntime as rt
 from mlgiddetect.utils import path_utils
 from mlgiddetect.dataloader import ImageContainer
-from mlgiddetect.geometry import WindowedResults
+from mlgiddetect.geometry import WindowedResults, EnsembleResults
 from mlgiddetect.inference import dino_graph
 from mlgiddetect.inference.tensorrt_dino import TensorRTSession
 
@@ -49,7 +49,7 @@ def _model_without_blocks(model_path, sess_options):
         #weights in separate files stay there (together they can exceed the 2 GB limit of a serialized model);
         #ONNX Runtime is told to read them from the folder of the model
         sess_options.add_session_config_entry('session.model_external_initializers_file_folder_path',
-                                              os.path.dirname(os.path.abspath(model_path)))
+                                              os.path.dirname(os.path.realpath(model_path)))     #follows links
         return model.SerializeToString()
     except (ImportError, ValueError) as e:
         logging.warning('MODEL.SKIP_BLOCKS: %s. Running the full model.', e)
@@ -57,11 +57,17 @@ def _model_without_blocks(model_path, sess_options):
 
 
 class Inference:
-    def __init__(self, config, model_path=None, skip_blocks=None):
-        """skip_blocks: overrides MODEL.SKIP_BLOCKS for this model."""
+    def __init__(self, config, model_path=None):
+        """model_path: the .onnx file to load. Without it the models of the config are used: MODEL.ONNX_BASE, or
+        with MODEL.ENSEMBLE_ENABLED both ONNX_BASE and ONNX_ENSEMBLE (``infer`` then returns EnsembleResults,
+        which standard_postprocessing fuses)."""
         self.config = config
+        self.members = None
         if model_path is None:
-            model_path = path_utils.get_model_path(config)
+            if _ensemble_requested(config):
+                self.members = load_sessions(config)
+                return
+            model_path = _base_model_path(config)
         if model_path is None:
             logging.error('could not get model file. Exiting')
             sys.exit()
@@ -71,7 +77,7 @@ class Inference:
         # Set intra-op threads explicitly so onnxruntime does NOT auto-pin CPU affinity
         # (pthread_setaffinity_np fails + floods stderr on cgroup-restricted SLURM nodes).
         sess_options.intra_op_num_threads = int(os.environ.get('SLURM_CPUS_PER_TASK', 4))
-        logging.info("Loading model")
+        logging.info("Loading model %s", model_path)
         available_providers = rt.get_available_providers()
         # onnxruntime GPU inference does NOT depend on torch's CUDA build, so we do not gate on
         # torch.cuda.is_available() (the conda env may ship a CPU-only torch while onnxruntime-gpu
@@ -91,21 +97,16 @@ class Inference:
             logging.info("Using the GPU for inference")
             sess_options.intra_op_num_threads = 1
 
-        if skip_blocks is None:
-            skip_blocks = getattr(config, 'MODEL_SKIP_BLOCKS', False)
-        if skip_blocks and config.MODEL_TYPE != 'dino':
-            logging.warning('MODEL.SKIP_BLOCKS is only supported for dino models, ignoring it.')
-            skip_blocks = False
+        skip_blocks = getattr(config, 'MODEL_SKIP_BLOCKS', False)
 
         if getattr(config, 'MODEL_TENSORRT', False):
-            if config.MODEL_TYPE != 'dino':
-                logging.warning('MODEL.TENSORRT is only supported for dino models, ignoring it.')
-            elif not use_gpu:
+            if not use_gpu:
                 logging.warning('MODEL.TENSORRT needs a usable GPU, using the CPU.')
             else:
                 self.sess = _tensorrt_session(model_path, skip_blocks)
                 if self.sess is not None:
                     logging.info('Using TensorRT (FP16)%s', ' with backbone blocks skipped' if self.sess.skips_blocks else '')
+                    self.model_type = _model_type(self.sess)
                     return
 
         model = _model_without_blocks(model_path, sess_options) if skip_blocks else model_path
@@ -118,13 +119,17 @@ class Inference:
             logging.warning('MODEL.SKIP_BLOCKS: ONNX Runtime could not load the reduced model. Running the full model.',
                             exc_info=True)
             self.sess = rt.InferenceSession(model_path, providers=preferred_providers, sess_options=sess_options)
+        self.model_type = _model_type(self.sess)
         if use_gpu and 'CUDAExecutionProvider' not in self.sess.get_providers():
             logging.warning('A GPU was found but ONNX Runtime could not use it (are the CUDA 12 libraries missing?). '
                             'Running on the CPU. See the GPU installation in the README.')
 
     def infer(self, img_container: ImageContainer, use_raw=False):
         """Run the model. For an image run in several 90 degree windows (converted_polar_image has
-        N > 1 entries) every window is run on its own and a ``WindowedResults`` list is returned."""
+        N > 1 entries) every window is run on its own and a ``WindowedResults`` list is returned.
+        An ensemble returns ``EnsembleResults`` with one of these per model."""
+        if self.members is not None:
+            return EnsembleResults(member.infer(img_container, use_raw) for member in self.members)
         if use_raw:
             return self._run(img_container.raw_polar_image.astype(np.float32))
         images = img_container.converted_polar_image.astype(np.float32)
@@ -149,39 +154,59 @@ class Inference:
                 raise
 
 
+#MODEL.ONNX_BASE / ONNX_ENSEMBLE keywords and the downloadable model each one stands for ('base' depends on MODEL.TYPE)
+MODEL_KEYWORDS = {'base_newbox': 'base_newbox', 'flagship_oldbox': 'flagship_oldbox',
+                  'flagship_newbox': 'flagship_newbox', 'faster_rcnn': 'frcnn', 'frcnn': 'frcnn', 'dino': 'dino'}
+
+
+def _model_type(session):
+    """'dino' or 'faster_rcnn', from what the loaded model returns."""
+    return 'dino' if 'pred_logits' in [output.name for output in session.get_outputs()] else 'faster_rcnn'
+
+
 def _resolve_onnx(config, value):
     """Map an ONNX config value to a model path.
 
-    'base'                 -> the default model mlgidDETECT downloads for MODEL_TYPE
-                              (path_utils.get_model_path).
-    a MODEL_URLS keyword   -> that named downloadable model, e.g. 'dino_old' (the legacy
-                              91-class model) or a future 'ssl_pretrain'; cached as <keyword>.onnx.
-    anything else          -> treated as a path to an .onnx file.
+    'base'            -> the default model of MODEL.TYPE
+    a model keyword   -> that downloadable model (MODEL_KEYWORDS), cached as <name>.onnx
+    anything else     -> treated as a path to an .onnx file.
     """
-    if value == 'base':
+    if not value or value == 'base':       #an empty value, e.g. from a form field, is the default
         return path_utils.get_model_path(config)
-    if value in path_utils.MODEL_URLS:
-        return path_utils.get_named_model_path(config, value)
+    if value in MODEL_KEYWORDS:
+        return path_utils.get_named_model_path(config, MODEL_KEYWORDS[value])
     return value
+
+
+def _base_model_path(config):
+    base = config.MODEL_ONNX_BASE
+    if config.MODEL_TYPE == 'faster_rcnn' and base in MODEL_KEYWORDS and MODEL_KEYWORDS[base] != 'frcnn':
+        logging.warning('MODEL.TYPE is faster_rcnn, ignoring MODEL.ONNX_BASE: %s.', base)
+        base = 'base'
+    return _resolve_onnx(config, base)
+
+
+def _ensemble_requested(config):
+    if not getattr(config, 'MODEL_ENSEMBLE_ENABLED', False):
+        return False
+    if not getattr(config, 'MODEL_ONNX_ENSEMBLE', None):
+        logging.warning('MODEL.ENSEMBLE_ENABLED is True but MODEL.ONNX_ENSEMBLE is unset; running ONNX_BASE alone.')
+        return False
+    return True
 
 
 def load_sessions(config):
     """Build the inference session(s) for this run.
 
     MODEL.ONNX_BASE is the model used on its own; MODEL.ONNX_ENSEMBLE is fused with it when
-    MODEL.ENSEMBLE_ENABLED is True (dino only). Each value is either a path to an .onnx file
-    or the keyword 'base' (the auto-downloaded default model for MODEL_TYPE).
+    MODEL.ENSEMBLE_ENABLED is True. Any two models can be combined. Each value is 'base', a model keyword
+    or a path to an .onnx file. MODEL.TENSORRT and MODEL.SKIP_BLOCKS apply to both.
 
-    dino + ENSEMBLE_ENABLED -> [ONNX_BASE, ONNX_ENSEMBLE]  (fused by ensemble_postprocessing)
-    otherwise               -> [ONNX_BASE]                 (faster_rcnn always lands here)
+    With MODEL.TYPE 'faster_rcnn' a dino keyword in ONNX_BASE is ignored: the type wins, as programs that let
+    the user pick a type pass it on top of a config file.
     """
-    base = _resolve_onnx(config, config.MODEL_ONNX_BASE)
-    if config.MODEL_TYPE == 'dino' and config.MODEL_ENSEMBLE_ENABLED:
-        if config.MODEL_ONNX_ENSEMBLE is None:
-            logging.warning('MODEL.ENSEMBLE_ENABLED is True but MODEL.ONNX_ENSEMBLE is unset; '
-                            'running ONNX_BASE alone.')
-            return [Inference(config, model_path=base)]
-        ensemble = _resolve_onnx(config, config.MODEL_ONNX_ENSEMBLE)
-        #block skipping was chosen for the base model; it costs the ssl_pretrain model much more AP
-        return [Inference(config, model_path=base), Inference(config, model_path=ensemble, skip_blocks=False)]
-    return [Inference(config, model_path=base)]
+    base = _base_model_path(config)
+    if not _ensemble_requested(config):
+        return [Inference(config, model_path=base)]
+    ensemble = _resolve_onnx(config, config.MODEL_ONNX_ENSEMBLE)
+    return [Inference(config, model_path=base), Inference(config, model_path=ensemble)]

@@ -12,7 +12,7 @@ from mlgiddetect.configuration import Config
 from mlgiddetect.geometry import PolarGeometry, stitch_windows
 from mlgiddetect.preprocessing import standard_preprocessing
 from mlgiddetect.preprocessing.geometry import calc_polar_image
-from mlgiddetect.postprocessing.utils import merge_window_boxes
+from mlgiddetect.postprocessing.utils import merge_window_boxes, fuse_detections
 from mlgiddetect.postprocessing import (boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy,
                                         polar_to_cartesian, standard_postprocessing)
 from mlgiddetect.dataloader import ImageContainer, load_img_from_disk
@@ -385,3 +385,27 @@ def test_close_rings_are_not_chained_into_one():
     #window 0 sees two rings 4 pixels apart, window 1 one box between them
     boxes = [[100, 50, 103, 450], [104, 50, 107, 450], [102, 260, 105, 450]]
     assert len(_join(boxes, [0, 0, 1])) == 2
+
+
+def _fuse(boxes, scores, member, labels=None):
+    out, s, _ = fuse_detections(Config(), torch.tensor(boxes, dtype=torch.float32), torch.tensor(scores),
+                                torch.tensor(labels or [0] * len(boxes)), torch.tensor(member))
+    return [[round(float(v)) for v in box] for box in out], [round(float(v), 2) for v in s]
+
+
+def test_ensemble_finds_one_peak_despite_different_box_widths():
+    #the same peak, 3 and 9 pixels wide: IoU 0.33 would keep both
+    narrow, wide = [100, 50, 103, 70], [97, 50, 106, 70]
+    assert _fuse([narrow, wide], [0.9, 0.5], [0, 1]) == ([narrow], [0.9])
+    #the box of the first model is used, with the better score
+    assert _fuse([narrow, wide], [0.5, 0.9], [0, 1]) == ([narrow], [0.9])
+    #found by one model only: unchanged
+    assert _fuse([wide], [0.9], [1]) == ([wide], [0.9])
+
+
+def test_ensemble_keeps_different_peaks():
+    #neighbours in q and in angle
+    assert len(_fuse([[100, 50, 103, 70], [104, 50, 113, 70]], [0.9, 0.8], [0, 1])[0]) == 2
+    assert len(_fuse([[100, 50, 103, 70], [100, 75, 103, 95]], [0.9, 0.8], [0, 1])[0]) == 2
+    #a ring and a segment at the same place
+    assert len(_fuse([[100, 0, 103, 400], [100, 190, 103, 210]], [0.9, 0.8], [0, 1], labels=[1, 0])[0]) == 2

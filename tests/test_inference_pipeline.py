@@ -182,3 +182,41 @@ def test_full_detection_pipeline(model_type):
 
     assert len(img_container.boxes) == len(img_container.scores)
     assert len(img_container.boxes) > 0, f'{model_type} found no peaks in the example image'
+
+
+def test_model_keywords_and_the_model_type(monkeypatch):
+    from mlgiddetect.inference import inference
+    from mlgiddetect.utils import path_utils
+    monkeypatch.setattr(path_utils, 'get_named_model_path', lambda config, key: f'/cache/{key}.onnx')
+    config = Config()
+    assert inference._base_model_path(config) == '/cache/dino.onnx'
+    config.MODEL_ONNX_BASE = ''                       #an empty form field
+    assert inference._base_model_path(config) == '/cache/dino.onnx'
+    config.MODEL_ONNX_BASE = 'flagship_newbox'
+    assert inference._base_model_path(config) == '/cache/flagship_newbox.onnx'
+    #a chosen type wins over a dino keyword of a config file
+    config.MODEL_TYPE = 'faster_rcnn'
+    assert inference._base_model_path(config) == '/cache/frcnn.onnx'
+    config.MODEL_ONNX_BASE = '/some/model.onnx'
+    assert inference._base_model_path(config) == '/some/model.onnx'
+
+
+def test_every_model_with_separate_weights_names_them_after_its_file():
+    from mlgiddetect.utils import path_utils
+    for key, url in path_utils.MODEL_DATA_URLS.items():
+        assert key in path_utils.MODEL_URLS and url.split('?')[0].endswith(f'/{key}.onnx.data')
+
+
+def test_split_rcnn_cuts_after_the_fixed_shape_part():
+    onnx = pytest.importorskip('onnx')
+    from onnx import helper
+    value = lambda name: helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 4])
+    nodes = [helper.make_node('Relu', ['image'], ['features'], name='/backbone/body/Relu'),
+             helper.make_node('NonZero', ['features'], ['found'], name='/roi_heads/NonZero'),
+             helper.make_node('Shape', ['image'], ['size'], name='/transform/Shape')]
+    model = helper.make_model(helper.make_graph(nodes, 'g', [value('image')], [value('found'), value('size')]))
+    front, tail = dino_graph.split_rcnn(model)
+    assert [n.name for n in front.graph.node] == ['/backbone/body/Relu']
+    assert [o.name for o in front.graph.output] == ['features']
+    assert [n.name for n in tail.graph.node] == ['/roi_heads/NonZero', '/transform/Shape']
+    assert [i.name for i in tail.graph.input] == ['image', 'features']

@@ -3,13 +3,13 @@ GENERAL:
 
 MODEL:
   TYPE: 'dino'                  #currently supported 'dino' and 'faster_rcnn'
-  ONNX_BASE: base               #model used when ENSEMBLE_ENABLED False; 'base' = auto-downloaded default, or a path to an .onnx
+  ONNX_BASE: base               #the model: 'base', 'base_newbox', 'flagship_oldbox', 'flagship_newbox', 'faster_rcnn' or an .onnx path
   REDOWNLOAD: False             #redownload the model for each run
   FORCE_CPU: False              #force inference on CPU
   TENSORRT: False               #TensorRT half precision, much faster, same detections (NVIDIA only), see README
-  SKIP_BLOCKS: False            #dino only: skip backbone blocks, faster but changes the detections, see README
-  ENSEMBLE_ENABLED: True       #dino only: fuse ONNX_BASE + ONNX_ENSEMBLE (detection-level)
-  ONNX_ENSEMBLE: ssl_pretrain   #second model, used only when ENSEMBLE_ENABLED True; 'ssl_pretrain' = auto-downloaded SSL model, or a path to an .onnx
+  SKIP_BLOCKS: False            #skip backbone blocks of the dino models, faster but changes the detections, see README
+  ENSEMBLE_ENABLED: False       #fuse the detections of ONNX_BASE and ONNX_ENSEMBLE (any two models)
+  ONNX_ENSEMBLE: base_newbox    #second model, used only when ENSEMBLE_ENABLED True; same values as ONNX_BASE
 
 PREPROCESSING:
   CUDA: False                   #use CUDA for preprocessing if available

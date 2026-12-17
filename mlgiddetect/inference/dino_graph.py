@@ -87,6 +87,48 @@ def skip_backbone_blocks(model):
     return model
 
 
+#the part of faster_rcnn with fixed shapes: backbone, feature pyramid and the convolutions of the region proposals
+_RCNN_FRONT = ('/backbone/', '/rpn/head/')
+
+
+def split_rcnn(model):
+    """Cut faster_rcnn into the fixed-shape front part, which TensorRT can run, and the rest, whose tensor sizes
+    depend on the detections and which stays in ONNX Runtime. Returns (front, tail); the outputs of the front
+    are inputs of the tail."""
+    import onnx
+    from onnx import helper, shape_inference
+    graph = model.graph
+    front_nodes = [node for node in graph.node if node.name.startswith(_RCNN_FRONT)]
+    if not front_nodes:
+        raise ValueError('unexpected model: no faster_rcnn backbone found')
+    names = {node.name for node in front_nodes}
+    produced = {name for node in front_nodes for name in node.output}
+    boundary = []
+    for node in graph.node:
+        if node.name not in names:
+            boundary += sorted(name for name in _names_read(node) if name in produced and name not in boundary)
+
+    front = onnx.ModelProto()
+    front.CopyFrom(model)
+    del front.graph.output[:]
+    front.graph.output.extend(helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, None) for name in boundary)
+    _remove_unused(front.graph, list(front.graph.node))
+    front = shape_inference.infer_shapes(front)
+
+    tail = onnx.ModelProto()
+    tail.CopyFrom(model)
+    for output in front.graph.output:
+        dims = [d.dim_value or None for d in output.type.tensor_type.shape.dim]
+        tail.graph.input.append(helper.make_tensor_value_info(output.name, onnx.TensorProto.FLOAT, dims or None))
+    _remove_unused(tail.graph, [node for node in tail.graph.node if node.name not in names])
+    #the image itself is only kept as an input if the rest of the model still reads it
+    read = {name for node in tail.graph.node for name in _names_read(node)}
+    inputs = [value for value in tail.graph.input if value.name in read]
+    del tail.graph.input[:]
+    tail.graph.input.extend(inputs)
+    return front, tail
+
+
 def use_plugin_attention(model):
     """Replace the sampling part of the encoder's deformable attention by one giwaxs::MSDA node per layer,
     in place. Only TensorRT with the plugin of tensorrt_dino can run the result."""

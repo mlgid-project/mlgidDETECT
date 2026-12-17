@@ -1,6 +1,9 @@
-"""TensorRT inference for the dino models (MODEL.TENSORRT), in half precision.
+"""TensorRT inference (MODEL.TENSORRT), in half precision.
 
-The slowest part of the model under TensorRT, the deformable attention sampling of the encoder, is replaced
+For faster_rcnn only the backbone and the region proposal convolutions run in TensorRT, the rest of the model
+works on data dependent tensor sizes and stays in ONNX Runtime.
+
+For the dino models, the slowest part of the model under TensorRT, the deformable attention sampling of the encoder, is replaced
 by one custom CUDA kernel with the same results. Needs the tensorrt Python bindings, onnx and cupy.
 """
 import hashlib
@@ -131,15 +134,21 @@ def engine_path(model_path, skip_blocks, trt_version, gpu_name):
     code = Path(__file__).read_bytes() + Path(dino_graph.__file__).read_bytes()
     key = f'{os.path.abspath(model_path)}|{stats}|{skip_blocks}|{trt_version}|{gpu_name}'
     digest = hashlib.sha256(key.encode() + code).hexdigest()[:16]
-    return path_utils.get_data_dir() / 'trt_cache' / f'{Path(model_path).stem}-{digest}' / 'dino.engine'
+    return path_utils.get_data_dir() / 'trt_cache' / f'{Path(model_path).stem}-{digest}' / 'model.engine'
 
 
 def _build_engine(trt, model_path, skip_blocks, path):
     import onnx
     model = onnx.load(model_path, load_external_data=False)
-    if skip_blocks:
-        dino_graph.skip_backbone_blocks(model)
-    dino_graph.use_plugin_attention(model)
+    tail = None
+    if 'pred_logits' in [output.name for output in model.graph.output]:     #dino
+        if skip_blocks:
+            dino_graph.skip_backbone_blocks(model)
+        dino_graph.use_plugin_attention(model)
+    else:                                                                   #faster_rcnn
+        if skip_blocks:
+            raise dino_graph.NoSkippableBlocks('blocks can only be skipped in dino models')
+        model, tail = dino_graph.split_rcnn(model)
     logging.info('Building the TensorRT engine (first start only, a few minutes for large models): %s', path)
     logger = trt.Logger(trt.Logger.ERROR)
     builder = trt.Builder(logger)
@@ -156,12 +165,42 @@ def _build_engine(trt, model_path, skip_blocks, path):
         raise RuntimeError('TensorRT engine build failed')
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f'{path.name}.{os.getpid()}')
+    if tail is not None:
+        onnx.save(tail, temporary)
+        os.replace(temporary, path.with_name('tail.onnx'))
     temporary.write_bytes(bytes(engine))
     os.replace(temporary, path)     #other processes never see a half written engine
 
 
+class _Tail:
+    """The part of faster_rcnn that runs in ONNX Runtime, fed with the outputs of the engine on the GPU."""
+
+    def __init__(self, path, buffers):
+        import onnxruntime as rt
+        options = rt.SessionOptions()
+        options.log_severity_level = 3
+        options.intra_op_num_threads = 1
+        self._session = rt.InferenceSession(str(path), sess_options=options,
+                                            providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
+        self._buffers = buffers
+        self.output_names = [output.name for output in self._session.get_outputs()]
+
+    def run(self, input_feed):
+        binding = self._session.io_binding()
+        for value in self._session.get_inputs():
+            if value.name in self._buffers:
+                buffer = self._buffers[value.name]
+                binding.bind_input(value.name, 'cuda', 0, np.float32, buffer.shape, buffer.data.ptr)
+            else:
+                binding.bind_cpu_input(value.name, np.ascontiguousarray(input_feed[value.name], dtype=np.float32))
+        for name in self.output_names:
+            binding.bind_output(name, 'cpu')
+        self._session.run_with_iobinding(binding)
+        return binding.copy_outputs_to_cpu()
+
+
 class TensorRTSession:
-    """A compiled engine with the parts of the onnxruntime.InferenceSession interface that are used here."""
+    """A compiled engine (for faster_rcnn followed by the rest of the model in ONNX Runtime) with the parts of the onnxruntime.InferenceSession interface that are used here."""
 
     def __init__(self, model_path, skip_blocks=False):
         trt = _import_tensorrt()
@@ -189,6 +228,8 @@ class TensorRTSession:
             self._context.set_tensor_address(name, buffer.data.ptr)
             is_input = self._engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
             (self._inputs if is_input else self._outputs)[name] = buffer
+        tail = path.with_name('tail.onnx')
+        self._tail = _Tail(tail, self._outputs) if tail.exists() else None
 
     def get_providers(self):
         return ['TensorrtExecutionProvider']
@@ -197,6 +238,11 @@ class TensorRTSession:
         from types import SimpleNamespace
         return [SimpleNamespace(name=name, shape=list(buffer.shape)) for name, buffer in self._inputs.items()]
 
+    def get_outputs(self):
+        from types import SimpleNamespace
+        names = self._tail.output_names if self._tail else ('pred_logits', 'pred_boxes')
+        return [SimpleNamespace(name=name) for name in names]
+
     def run(self, output_names, input_feed):
         for name, array in input_feed.items():
             self._inputs[name].set(np.ascontiguousarray(array, dtype=self._inputs[name].dtype))
@@ -204,4 +250,6 @@ class TensorRTSession:
         if not self._context.execute_async_v3(self._stream.ptr):
             raise RuntimeError('TensorRT inference failed')
         self._stream.synchronize()
+        if self._tail:
+            return self._tail.run(input_feed)
         return [self._outputs[name].get() for name in (output_names or ('pred_logits', 'pred_boxes'))]

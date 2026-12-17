@@ -1,8 +1,8 @@
 import logging
 import numpy as np
 import torch
-from mlgiddetect.geometry import PolarGeometry, WindowedResults
-from mlgiddetect.postprocessing.utils import filter_boxes, onnx_to_xyxy, merge_window_boxes
+from mlgiddetect.geometry import PolarGeometry, WindowedResults, EnsembleResults
+from mlgiddetect.postprocessing.utils import filter_boxes, onnx_to_xyxy, merge_window_boxes, fuse_detections
 from mlgiddetect.postprocessing import boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy, SmallQFilter, MergeBoxesPostprocessing, StandardPostprocessing, polar_to_cartesian
 
 def _roi_active(config):
@@ -39,6 +39,11 @@ def _apply_roi(config, img_container):
     return img_container
 
 
+def _is_dino(raw):
+    """dino returns logits (1, queries, classes) and boxes, faster_rcnn boxes (N, 4) and scores."""
+    return np.asarray(raw[0]).ndim == 3
+
+
 def _is_empty(raw_results):
     if isinstance(raw_results, WindowedResults):
         return any(r[0].size == 0 for r in raw_results)
@@ -66,7 +71,7 @@ def _pool_windows(config, img_container, raw_windowed):
 
     boxes, scores, labels, win_ids = [], [], [], []
     for k, (window, raw) in enumerate(zip(windows, raw_windowed)):
-        if config.MODEL_TYPE == 'dino':
+        if _is_dino(raw):
             onnx_to_xyxy(config, img_container, raw)
             b, sc, lb = img_container.boxes.clone(), img_container.scores.clone(), img_container.pred_labels.clone()
         else:
@@ -113,6 +118,9 @@ def _frcnn_postprocessing(boxes, scores):
 
 
 def standard_postprocessing(img_container, raw_results):
+    if isinstance(raw_results, EnsembleResults):
+        img_container.config.POSTPROCESSING_CLASSAWARE_NMS = True
+        return ensemble_postprocessing(img_container, list(raw_results))
     if _is_empty(raw_results):
         logging.error('No peaks found in image %s. Maybe try another contrast correction.', img_container.nr)
         return img_container
@@ -126,12 +134,13 @@ def standard_postprocessing(img_container, raw_results):
         if labels is not None:
             img_container.pred_labels = labels
 
-    if config.MODEL_TYPE == 'dino':
+    dino = _is_dino(raw_results[0] if windowed else raw_results)
+    if dino:
         if not windowed:
             img_container = onnx_to_xyxy(config, img_container, raw_results)
         img_container = filter_boxes(config, img_container)
 
-    if config.MODEL_TYPE == 'faster_rcnn':
+    else:
         if not windowed:
             img_container.boxes, img_container.scores = torch.tensor(raw_results[0]), torch.tensor(raw_results[1])
         img_container.boxes, img_container.scores = _frcnn_postprocessing(img_container.boxes, img_container.scores)
@@ -140,38 +149,45 @@ def standard_postprocessing(img_container, raw_results):
     return _polar_boxes_to_xy(config, img_container)
 
 
-def _ensemble_topk(config, img_container, raw_results):
-    """dino onnx_to_xyxy (top-k cxcywh->xyxy) for one model; return its detection pool
-    (over all windows, in global coordinates, for an image that was run in several windows)."""
-    if isinstance(raw_results, WindowedResults):
-        return _pool_windows(config, img_container, raw_results)
-    onnx_to_xyxy(config, img_container, raw_results)
-    return (img_container.boxes.clone(), img_container.scores.clone(),
-            img_container.pred_labels.clone())
+def _ensemble_detections(config, img_container, raw_results):
+    """(boxes, scores, labels) of one member of an ensemble (over all windows, in global coordinates, for an
+    image that was run in several windows)."""
+    windowed = isinstance(raw_results, WindowedResults)
+    if _is_dino(raw_results[0] if windowed else raw_results):
+        if windowed:
+            return _pool_windows(config, img_container, raw_results)
+        onnx_to_xyxy(config, img_container, raw_results)    #top-k cxcywh -> xyxy
+        return (img_container.boxes.clone(), img_container.scores.clone(),
+                img_container.pred_labels.clone())
+
+    if windowed:
+        boxes, scores, _ = _pool_windows(config, img_container, raw_results)
+    else:
+        boxes, scores = torch.tensor(raw_results[0]), torch.tensor(raw_results[1])
+    boxes, scores = _frcnn_postprocessing(boxes, scores)
+    #faster_rcnn has no ring / segment classes: an arc over more than 45 degrees counts as a ring
+    labels = (boxes[:, 3] - boxes[:, 1] > config.PREPROCESSING_POLAR_SHAPE[0] / 2).long()
+    return boxes, scores, labels
 
 
 def ensemble_postprocessing(img_container, raw_results_list):
-    """Detection-level fusion of >=2 dino models (mirrors mlgidDETECT_DINO/ensemble_eval.py).
+    """Detection-level fusion of two or more models (mirrors mlgidDETECT_DINO/ensemble_eval.py).
 
-    Pools each model's top-k detections, then runs the SAME class-aware NMS (filter_boxes) over
-    the union, then the standard q-space coordinate transforms. The two models (ssl1 + baseline)
-    are complementary, so pooling at full confidence (NMS) beats agreement-weighted fusion (WBF).
+    Pools the detections of each model and removes duplicates over the union (fuse_detections), then the standard
+    q-space coordinate transforms. The first entry of raw_results_list is the model MODEL.ONNX_BASE.
     """
-    if any(_is_empty(r) for r in raw_results_list):
+    config = img_container.config
+    found = [(k, r) for k, r in enumerate(raw_results_list) if not _is_empty(r)]
+    if not found:
         logging.error('No peaks found in image %s.', img_container.nr)
         return img_container
-    config = img_container.config
-    assert config.MODEL_TYPE == 'dino', 'ensemble_postprocessing supports MODEL_TYPE=dino only'
-    raw_results_list = [_as_windowed(config, r) for r in raw_results_list]
 
-    boxes, scores, labels = [], [], []
-    for raw in raw_results_list:
-        b, s, l = _ensemble_topk(config, img_container, raw)
-        boxes.append(b); scores.append(s); labels.append(l)
-    img_container.boxes = torch.cat(boxes)
-    img_container.scores = torch.cat(scores)
-    img_container.pred_labels = torch.cat(labels)
-
-    img_container = filter_boxes(config, img_container)          # class-aware NMS over the pool
+    boxes, scores, labels, member = [], [], [], []
+    for k, raw in found:
+        b, s, l = _ensemble_detections(config, img_container, _as_windowed(config, raw))
+        boxes.append(b.float()); scores.append(s.float()); labels.append(l.long())
+        member.append(torch.full((len(b),), k))
+    img_container.boxes, img_container.scores, img_container.pred_labels = fuse_detections(
+        config, torch.cat(boxes), torch.cat(scores), torch.cat(labels), torch.cat(member))
     img_container = _apply_roi(config, img_container)
     return _polar_boxes_to_xy(config, img_container)

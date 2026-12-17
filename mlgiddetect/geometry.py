@@ -325,6 +325,11 @@ class WindowedResults(list):
     (each entry is the usual ``sess.run`` output list), in the order of ``PolarGeometry.windows()``."""
 
 
+class EnsembleResults(list):
+    """Raw model outputs of an ensemble: one entry per model (each the output list or ``WindowedResults`` of
+    that model)."""
+
+
 def stitch_windows(geometry: PolarGeometry, windows_img: np.ndarray) -> np.ndarray:
     """Merge the (N, 1, rows, cols) model inputs into one (canvas_rows, cols) image (for plotting)."""
     wins = geometry.windows()

@@ -127,32 +127,35 @@ ROI:
 
 ### Model selection & ensemble
 
-Models are configured in the `MODEL` section of a config file. Each model slot accepts either a
-**keyword** (a model that is auto-downloaded and cached in `~/.local/share/mlgiddetect/`) or a
-**path** to a local `.onnx` file:
+Models are configured in the `MODEL` section of a config file. `ONNX_BASE` and `ONNX_ENSEMBLE` take a
+**keyword** (a model that is downloaded once and cached in `~/.local/share/mlgiddetect/`) or a **path** to a local
+`.onnx` file:
 
-| keyword | model |
-|---|---|
-| `base` | default model for `TYPE` (the 2-class class-aware dino model, or the faster_rcnn model) |
-| `ssl_pretrain` | SSL-pretrained 2-class dino model |
-| `dino_old` | legacy single-class (91-class) dino model |
+| keyword | model | download |
+|---|---|---|
+| `base` | the default model of `TYPE`: dino (Swin-L, old box ratio), or faster_rcnn | 1.2 GB / 0.1 GB |
+| `base_newbox` | Swin-L dino, new box ratio (boxes with the Gaussian proportions of the peaks) | 1.2 GB |
+| `flagship_oldbox` | DINOv3 ViT-H+ dino, old box ratio | 3.5 GB |
+| `flagship_newbox` | DINOv3 ViT-H+ dino, new box ratio | 3.5 GB |
+| `faster_rcnn` | faster_rcnn | 0.1 GB |
 
 ```yaml
 MODEL:
   TYPE: 'dino'                 # 'dino' or 'faster_rcnn'
-  ONNX_BASE: base              # model used on its own; a keyword or a path to an .onnx
-  ENSEMBLE_ENABLED: False      # dino only: fuse ONNX_BASE + ONNX_ENSEMBLE (detection-level)
-  ONNX_ENSEMBLE: ssl_pretrain  # second model, used only when ENSEMBLE_ENABLED is True
+  ONNX_BASE: base              # a keyword or a path to an .onnx
+  ENSEMBLE_ENABLED: False      # fuse the detections of ONNX_BASE and ONNX_ENSEMBLE
+  ONNX_ENSEMBLE: base_newbox   # second model, used only when ENSEMBLE_ENABLED is True
 ```
 
-- **Single model** — `ENSEMBLE_ENABLED: False` runs `ONNX_BASE` alone.
-- **Ensemble (dino only)** — `ENSEMBLE_ENABLED: True` runs `ONNX_BASE` + `ONNX_ENSEMBLE` and fuses
-  their detections with class-aware NMS. Both members must be 2-class ring/segment models, so keep
-  `POSTPROCESSING.CLASSAWARE_NMS: True`.
-- **faster_rcnn** — the ensemble is ignored; the single `ONNX_BASE` model is always used.
-
-To use the legacy model, set `ONNX_BASE: dino_old`, `ENSEMBLE_ENABLED: False` and
-`POSTPROCESSING.CLASSAWARE_NMS: False` (the 91-class model needs single-class NMS).
+- **faster_rcnn** is selected with `TYPE: 'faster_rcnn'` or `ONNX_BASE: faster_rcnn`. With `TYPE: 'faster_rcnn'`,
+  a dino keyword in `ONNX_BASE` is ignored.
+- **Ensemble** works with any two models. Detections of both are pooled. Two that describe the same peak (overlapping,
+  or each centred inside the other) become one, with the higher score and, if `ONNX_BASE` found it, the box of
+  `ONNX_BASE`. So put the model whose box sizes you want in `ONNX_BASE`. faster_rcnn has no ring / segment classes;
+  in an ensemble, its arcs over more than 45 degrees count as rings.
+- Measured AP (organic / 41 images): `base` + `base_newbox` 0.594 / 0.776, `flagship_oldbox` + `flagship_newbox`
+  0.704 / 0.782. An ensemble costs the time of both models.
+- A model kept in two files (`.onnx` and `.onnx.data`) needs both in the same folder, under their original names.
 
 ### Using the PyPI package
 
@@ -180,38 +183,39 @@ pip install onnxruntime
 
 To use CUDA for preprocessing, use the install instructions for GPU support.
 
-### Faster inference for dino models (NVIDIA)
+### Faster inference (NVIDIA)
 
 Two independent settings, both off by default:
 
 ```yaml
 MODEL:
   TENSORRT: True        # run through TensorRT in half precision, practically the same detections
-  SKIP_BLOCKS: True     # skip backbone blocks, changes the detections
+  SKIP_BLOCKS: True     # dino models only: skip backbone blocks, changes the detections
 ```
 
-Measured on an RTX 5070 with the `.[gpu]` installation, one model, per model call. AP on the two labelled test sets
-(organic, 41 images):
+Time per model call on an RTX 5070 with the `.[gpu]` installation, and AP on two labelled test sets (organic,
+41 images):
 
-| TENSORRT | SKIP_BLOCKS | time        | AP            |
-|----------|-------------|-------------|---------------|
-| False    | False       | about 135 ms | 0.552 / 0.759 |
-| True     | False       | 19 ms       | 0.550 / 0.764 |
-| True     | True        | 13 ms       | 0.540 / 0.756 |
+| model | ONNX Runtime | TensorRT | TensorRT + SKIP_BLOCKS | AP | AP with SKIP_BLOCKS |
+|---|---|---|---|---|---|
+| `base` | 128 ms | 18 ms | 12 ms | 0.550 / 0.761 | 0.542 / 0.756 |
+| `base_newbox` | 128 ms | 18 ms | 13 ms | 0.509 / 0.751 | 0.515 / 0.738 |
+| `flagship_oldbox` | 279 ms | 50 ms | 39 ms | 0.686 / 0.767 | 0.673 / 0.769 |
+| `flagship_newbox` | 278 ms | 50 ms | 38 ms | 0.615 / 0.788 | 0.623 / 0.795 |
+| `faster_rcnn` | 18 ms | 10 ms | - | 0.406 / 0.708 | - |
 
-`SKIP_BLOCKS` picks the blocks for the backbone of the model: 14 of the 18 blocks of the third stage for the Swin-L
-models (the table above), 8 of the 32 blocks for the DINOv3 ViT-H+ flagship models. On the flagship models it takes
-TensorRT from about 50 ms to 39 ms per model call, with AP 0.683 / 0.765 to 0.674 / 0.770 (old box ratio) and
-0.624 / 0.786 to 0.623 / 0.795 (new box ratio). Models with another backbone run in full, with a warning.
+The new box ratio models are scored against the same labels as the others, so their wider boxes affect the matching.
 
-The blocks to skip were chosen on these test sets, so check `SKIP_BLOCKS` on your own data. It is not applied to the
-second model of the ensemble, because `ssl_pretrain` loses much more AP without them.
-Ensemble AP: 0.603 / 0.779 with both off, 0.597 / 0.772 with `TENSORRT`, 0.595 / 0.766 with both on.
+`SKIP_BLOCKS` picks the blocks for the backbone of the model: 14 of the 18 blocks of the third stage of the Swin-L
+models, 8 of the 32 blocks of the ViT-H+ flagship models. Other models run in full, with a warning. The blocks were
+chosen on these test sets, so check the setting on your own data.
+
+With faster_rcnn, only the backbone and the region proposal convolutions run in TensorRT. The rest works on tensor
+sizes that depend on the detections and stays in ONNX Runtime.
 
 `TENSORRT` needs the GPU installation above.
 
 - With `TENSORRT`, the first start compiles an engine for each model, which takes about a minute. It is cached in
-  `~/.local/share/mlgiddetect/trt_cache` (about 0.3 to 0.6 GB per model) and rebuilt when the model file,
+  `~/.local/share/mlgiddetect/trt_cache` (about 0.1 to 1.7 GB per model and setting) and rebuilt when the model file,
   `SKIP_BLOCKS`, TensorRT, the GPU or the code that builds it changes. Old folders are not deleted automatically.
 - If TensorRT cannot be used, a warning is logged and the model runs through ONNX Runtime.
-- faster_rcnn ignores both settings.

@@ -23,17 +23,18 @@ class Config:
         self.MODEL_TYPE = 'dino'
         #If True, force model inference to be performed using the CPU 
         self.MODEL_FORCE_CPU = False
-        #If True, run dino models with TensorRT in half precision (NVIDIA GPUs only). Much faster with practically
-        #the same detections; falls back to ONNX Runtime if TensorRT cannot be used.
+        #If True, run the models with TensorRT in half precision (NVIDIA GPUs only; faster_rcnn partly). Much faster with
+        #practically the same detections; falls back to ONNX Runtime if TensorRT cannot be used.
         self.MODEL_TENSORRT = False
         #If True, skip backbone blocks (dino only): 14 of the 18 blocks of the third stage of the Swin-L models, 8 of
-        #the 32 blocks of the ViT-H+ flagship models. Faster still, but changes the detections. Not applied to the second model of the ensemble.
+        #the 32 blocks of the ViT-H+ flagship models. Faster still, but changes the detections.
         self.MODEL_SKIP_BLOCKS = False
-        #if True: activate detection-level ensemble (dino only): fuse ONNX_BASE + ONNX_ENSEMBLE.
+        #if True: activate detection-level ensemble: fuse ONNX_BASE + ONNX_ENSEMBLE (any two models).
         self.MODEL_ENSEMBLE_ENABLED = False
-        #'base' -> the model mlgidDETECT downloads automatically for MODEL_TYPE; or a path to an .onnx file.
+        #'base' -> the default model of MODEL_TYPE; 'base_newbox', 'flagship_oldbox', 'flagship_newbox', 'faster_rcnn'
+        #-> that model (downloaded automatically); or a path to an .onnx file.
         self.MODEL_ONNX_BASE = 'base'
-        #second model, used only when MODEL_ENSEMBLE_ENABLED is True (dino). This can either be 'ssl_pretrain', 'base', or any onnx file path
+        #second model, used only when MODEL_ENSEMBLE_ENABLED is True; the same values as MODEL_ONNX_BASE
         self.MODEL_ONNX_ENSEMBLE = None
         #Input paths to dataset (pygid NeXus h5) or image (e.g. tif)
         self.INPUT_IMGPATH = None

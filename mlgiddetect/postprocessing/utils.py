@@ -1,6 +1,6 @@
 import numpy as np
 import torch
-from torchvision.ops import nms
+from torchvision.ops import nms, box_iou
 
 # for output bounding box post-processing
 def box_cxcywh_to_xyxy(config, x):
@@ -66,6 +66,43 @@ def filter_boxes(config, img_container):
 
     return img_container
 
+
+
+def fuse_detections(config, boxes, scores, labels, member):
+    """Class-aware NMS over the pooled detections of an ensemble, then the score threshold (like filter_boxes).
+
+    member: which model each box comes from (0 = ONNX_BASE). Two boxes of one class describe the same peak if their
+    IoU is above the NMS threshold of the class, or if they come from different models and the centre of each lies
+    inside the other: models can be trained on different box sizes (the new box ratio boxes are 2-3 times wider),
+    and IoU alone then keeps both. The box with the highest score stays; if ONNX_BASE found the peak as well, its
+    box is used, so that box sizes follow one convention.
+    """
+    centre = (boxes[:, :2] + boxes[:, 2:]) / 2
+    inside = ((centre[:, None, :] >= boxes[None, :, :2]) & (centre[:, None, :] <= boxes[None, :, 2:])).all(-1)
+    same_place = inside & inside.T
+    iou = box_iou(boxes, boxes)
+    threshold = torch.where(labels == 1, config.POSTPROCESSING_NMSIOU_RING, config.POSTPROCESSING_NMSIOU_SEG)
+
+    alive = torch.ones(len(boxes), dtype=torch.bool)
+    kept, shapes = [], []
+    for i in torch.argsort(scores, descending=True, stable=True).tolist():
+        if not alive[i]:
+            continue
+        duplicate = (iou[i] > threshold[i]) | (same_place[i] & (member != member[i]))
+        duplicate &= alive & (labels == labels[i])
+        duplicate[i] = True
+        shape = i
+        if member[i] != 0:
+            of_base = torch.where(duplicate & same_place[i] & (member == 0))[0]
+            if len(of_base):
+                shape = int(of_base[scores[of_base].argmax()])
+        kept.append(i)
+        shapes.append(shape)
+        alive &= ~duplicate
+
+    kept, shapes = torch.tensor(kept, dtype=torch.long), torch.tensor(shapes, dtype=torch.long)
+    above = scores[kept] > config.POSTPROCESSING_SCORE
+    return boxes[shapes][above], scores[kept][above], labels[kept][above]
 
 
 def _rows_in_gap(data_mask, box_low, box_high):
