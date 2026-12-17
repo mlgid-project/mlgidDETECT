@@ -45,6 +45,31 @@ def filter_score(predictions: Tensor, scores: Tensor, level: float = 0.1):
     indices = scores > level
     return predictions[indices], scores[indices]
 
+def _merge_mean_quantile(boxes, scores, labels, num_clusters, quantile):
+    """One box per cluster: score-weighted mean of q, width and angle, a quantile of the angular half widths."""
+    qs, a_qs = (boxes[:, :2] + boxes[:, 2:]).T / 2
+    ws, a_ws = (boxes[:, 2:] - boxes[:, :2]).T / 2
+
+    #most clusters are a single box, which keeps its values: only the larger ones need any work
+    member = torch.empty(num_clusters, dtype=torch.long)
+    member[labels] = torch.arange(len(labels))
+    values = torch.stack([qs[member], ws[member], a_qs[member], a_ws[member]])
+    merged_scores = scores[member]
+    for label in torch.where(torch.bincount(labels, minlength=num_clusters) > 1)[0].tolist():
+        cluster = torch.where(labels == label)[0]
+        weight = scores[cluster] / scores[cluster].sum()
+        values[:, label] = torch.stack([
+            (qs[cluster] * weight).sum(0),
+            (ws[cluster] * weight).sum(0),
+            (a_qs[cluster] * weight).sum(0),
+            torch.quantile(a_ws[cluster], quantile),
+        ])
+        merged_scores[label] = scores[cluster].max()
+
+    q, w, a_q, a_w = values
+    return torch.stack([q - w, a_q - a_w, q + w, a_q + a_w], dim=-1), merged_scores
+
+
 def merge_boxes(
         boxes, scores,
         min_iou: float = 0.3,
@@ -61,34 +86,14 @@ def merge_boxes(
     graph = csr_matrix((iou_mtx * q_mtx).detach().cpu().numpy())
     num_clusters, labels = connected_components(graph, directed=False, return_labels=True)
 
+    if mode == 'mean-quantile':
+        return _merge_mean_quantile(boxes, scores, torch.from_numpy(labels).long(), num_clusters, quantile)
+
     merged_scores = torch.stack([
         scores[labels == label].max() for label in range(num_clusters)
     ], dim=0)
 
-    if mode == 'mean-quantile':
-        score_weights = [
-            scores[labels == label] / scores[labels == label].sum()
-            for label in range(num_clusters)
-        ]
-
-        qs, a_qs = (boxes[:, :2] + boxes[:, 2:]).T / 2
-        ws, a_ws = (boxes[:, 2:] - boxes[:, :2]).T / 2
-
-        qs, ws, a_qs, a_ws = torch.stack([
-            torch.stack([
-                (qs[labels == label] * weight).sum(0),
-                (ws[labels == label] * weight).sum(0),
-                (a_qs[labels == label] * weight).sum(0),
-                torch.quantile(a_ws[labels == label], quantile),
-                #                 a_ws[labels == label].max(0).values,
-            ]) for label, weight in enumerate(score_weights)
-        ], 1)
-
-        merged_boxes = torch.stack([
-            qs - ws, a_qs - a_ws, qs + ws, a_qs + a_ws
-        ], dim=-1)
-
-    elif mode == 'mean':
+    if mode == 'mean':
         merged_boxes = torch.stack([
             (
                     boxes[labels == label] * scores[labels == label][:, None]

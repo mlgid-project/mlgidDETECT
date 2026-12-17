@@ -14,6 +14,7 @@ from mlgiddetect.preprocessing.geometry import _polar_maps
 from mlgiddetect.geometry import PolarGeometry, stitch_windows
 from mlgiddetect.preprocessing import standard_preprocessing
 from mlgiddetect.preprocessing.geometry import calc_polar_image
+from mlgiddetect.postprocessing.faster_rcnn import merge_boxes
 from mlgiddetect.postprocessing.utils import merge_window_boxes, fuse_detections
 from mlgiddetect.postprocessing import (boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy,
                                         polar_to_cartesian, standard_postprocessing)
@@ -432,3 +433,18 @@ def test_polar_grid_is_computed_once_per_geometry():
     region = PolarGeometry.from_config(config)
     assert _polar_maps(plain)[0] is _polar_maps(PolarGeometry.from_config(Config(), img_shape=(200, 200)))[0]
     assert not np.array_equal(_polar_maps(plain)[0], _polar_maps(region)[0])
+
+
+def test_ensemble_takes_the_base_box_even_if_its_score_is_below_the_threshold():
+    narrow, wide = [100, 50, 103, 70], [97, 50, 106, 70]
+    assert _fuse([narrow, wide], [0.01, 0.9], [0, 1]) == ([narrow], [0.9])
+    assert _fuse([narrow, wide], [0.01, 0.02], [0, 1]) == ([], [])
+
+
+def test_merge_boxes_merges_overlapping_boxes_and_keeps_single_ones():
+    boxes = torch.tensor([[100., 50., 104., 70.], [101., 50., 105., 70.], [300., 10., 304., 30.]])
+    merged, scores = merge_boxes(boxes, torch.tensor([0.75, 0.25, 0.5]))
+    assert torch.allclose(merged, torch.tensor([[100.25, 50., 104.25, 70.], [300., 10., 304., 30.]]))
+    assert scores.tolist() == [0.75, 0.5]
+    empty, none = merge_boxes(boxes[:0], scores[:0])
+    assert empty.shape == (0, 4) and none.numel() == 0

@@ -86,6 +86,10 @@ def fuse_detections(config, boxes, scores, labels, member):
     alive = torch.ones(len(boxes), dtype=torch.bool)
     kept, shapes = [], []
     for i in torch.argsort(scores, descending=True, stable=True).tolist():
+        #from the highest score down, so none of the rest reaches the result. The pooled boxes are mostly such
+        #low-score candidates; above the threshold they still count as duplicates and can give their box
+        if scores[i] <= config.POSTPROCESSING_SCORE:
+            break
         if not alive[i]:
             continue
         duplicate = (iou[i] > threshold[i]) | (same_place[i] & (member != member[i]))
@@ -101,8 +105,7 @@ def fuse_detections(config, boxes, scores, labels, member):
         alive &= ~duplicate
 
     kept, shapes = torch.tensor(kept, dtype=torch.long), torch.tensor(shapes, dtype=torch.long)
-    above = scores[kept] > config.POSTPROCESSING_SCORE
-    return boxes[shapes][above], scores[kept][above], labels[kept][above]
+    return boxes[shapes], scores[kept], labels[kept]
 
 
 def _rows_in_gap(data_mask, box_low, box_high):
