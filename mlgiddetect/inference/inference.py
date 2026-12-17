@@ -107,6 +107,7 @@ class Inference:
                 if self.sess is not None:
                     logging.info('Using TensorRT (FP16)%s', ' with backbone blocks skipped' if self.sess.skips_blocks else '')
                     self.model_type = _model_type(self.sess)
+                    self._warm_up()
                     return
 
         model = _model_without_blocks(model_path, sess_options) if skip_blocks else model_path
@@ -123,6 +124,19 @@ class Inference:
         if use_gpu and 'CUDAExecutionProvider' not in self.sess.get_providers():
             logging.warning('A GPU was found but ONNX Runtime could not use it (are the CUDA 12 libraries missing?). '
                             'Running on the CPU. See the GPU installation in the README.')
+        self._warm_up()
+
+    def _warm_up(self):
+        """The first runs on a GPU are several times slower than the later ones (kernels are loaded, memory is
+        allocated). They are made on a dummy image while loading, so the first frame is not held up."""
+        if self.sess.get_providers()[0] == 'CPUExecutionProvider':
+            return      #nothing to gain, and a run takes long there
+        try:
+            image = np.random.default_rng(0).random(self.sess.get_inputs()[0].shape).astype(np.float32)
+            for _ in range(2):
+                self._run(image)
+        except Exception:
+            logging.warning('The warm-up run of the model failed, the first frame will be slower.', exc_info=True)
 
     def infer(self, img_container: ImageContainer, use_raw=False):
         """Run the model. For an image run in several 90 degree windows (converted_polar_image has
