@@ -3,6 +3,7 @@ import sys
 import logging
 import numpy as np
 import onnxruntime as rt
+from mlgiddetect import model_cache
 from mlgiddetect.utils import path_utils
 from mlgiddetect.dataloader import ImageContainer
 from mlgiddetect.geometry import WindowedResults, EnsembleResults
@@ -57,10 +58,11 @@ def _model_without_blocks(model_path, sess_options):
 
 
 class Inference:
-    def __init__(self, config, model_path=None):
+    def __init__(self, config, model_path=None, use_cache=True):
         """model_path: the .onnx file to load. Without it the models of the config are used: MODEL.ONNX_BASE, or
         with MODEL.ENSEMBLE_ENABLED both ONNX_BASE and ONNX_ENSEMBLE (``infer`` then returns EnsembleResults,
-        which standard_postprocessing fuses)."""
+        which standard_postprocessing fuses). A model that a running model cache holds with the same settings is
+        used from there instead of being loaded (see mlgiddetect.model_cache; use_cache=False loads it here)."""
         self.config = config
         self.members = None
         if model_path is None:
@@ -72,6 +74,15 @@ class Inference:
             logging.error('could not get model file. Exiting')
             sys.exit()
 
+        self._model_path = model_path
+        self.sess = model_cache.cached_session(config, model_path) if use_cache else None
+        if self.sess is None:
+            self._load(config, model_path)
+        else:
+            self.model_type = _model_type(self.sess)
+
+    def _load(self, config, model_path):
+        """Set up the session in this process."""
         sess_options = rt.SessionOptions()
         sess_options.log_severity_level = 3
         # Set intra-op threads explicitly so onnxruntime does NOT auto-pin CPU affinity
@@ -157,6 +168,10 @@ class Inference:
 
         try:
             return self.sess.run(None, {input_name: image})
+        except model_cache.CacheGone:
+            logging.warning('The model cache was stopped, loading the model here.')
+            self._load(self.config, self._model_path)
+            return self._run(image)
         except rt.capi.onnxruntime_pybind11_state.RuntimeException as e:
             error_message = str(e)
             if "Failed to allocate memory" in error_message or "BFCArena::AllocateRawInternal" in error_message:

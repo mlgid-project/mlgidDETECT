@@ -157,6 +157,34 @@ MODEL:
   0.704 / 0.782. An ensemble costs the time of both models.
 - A model kept in two files (`.onnx` and `.onnx.data`) needs both in the same folder, under their original names.
 
+### Keeping models loaded between runs
+
+Loading a model takes a few seconds, on every run. A model cache keeps models loaded in a background process:
+
+```bash
+mlgiddetect-cache start --config dino.yaml   # the models and settings of a config file
+mlgiddetect-cache start base faster_rcnn     # or name the models (options: --tensorrt --skip-blocks --cpu)
+mlgiddetect-cache status                     # cached models, RAM and GPU memory in use
+mlgiddetect-cache stop                       # frees the memory
+```
+
+`python -m mlgiddetect.model_cache` does the same as `mlgiddetect-cache`. While it runs, `python main.py`, notebooks
+and every other program that uses `Inference` find it on their own, from any folder or environment. Only the model
+runs in the cache process; pre- and postprocessing stay where they were. Without a running cache nothing changes.
+
+```python
+from mlgiddetect.configuration import Config
+from mlgiddetect.inference import Inference
+
+model = Inference(Config('dino.yaml'))   # immediate if the cache holds the model, else loaded here
+```
+
+- A model is taken from the cache only if the file and `TENSORRT`, `SKIP_BLOCKS` and `FORCE_CPU` are the same as in
+  the run. Otherwise it is loaded as usual, and a warning says why. `start` again to add models.
+- The models stay in (GPU) memory until `stop` or a reboot. Restart the cache after updating mlgidDETECT.
+- Sending the images to the cache process adds about 1 ms per model call. Several clients take turns.
+- The cache serves only your user on this machine. Its log is `/tmp/mlgiddetect-cache-<user id>/server.log`.
+
 ### Using the PyPI package
 
 Use [mlgidDETECT_tutorial.ipynb](https://github.com/mlgid-project/mlgidDETECT/blob/main/mlgidDETECT_tutorial.ipynb) to get started.

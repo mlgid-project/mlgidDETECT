@@ -50,6 +50,7 @@ include = ["mlgiddetect*"]
 
 [project.scripts]
 mlgiddetect = "mlgiddetect.main:main"
+mlgiddetect-cache = "mlgiddetect.model_cache:main"
 
 [build-system]
 requires = ["setuptools>=65", "wheel"]
