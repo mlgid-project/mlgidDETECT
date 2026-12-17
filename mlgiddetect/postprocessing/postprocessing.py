@@ -45,6 +45,14 @@ def _is_empty(raw_results):
     return raw_results[0].size == 0
 
 
+def _data_mask(img_container, geometry):
+    """Where the polar canvas has data (bool, canvas_rows x cols), or None if that is not known."""
+    canvas = getattr(img_container, 'raw_polar_image', None)
+    if not isinstance(canvas, np.ndarray) or canvas.shape != (geometry.canvas_rows, geometry.polar_shape[1]):
+        return None
+    return np.nan_to_num(canvas) != 0
+
+
 def _pool_windows(config, img_container, raw_windowed):
     """Decode the raw outputs of every window, move the boxes into the global polar-canvas
     coordinates (``PolarGeometry``), drop boxes that sit on an internal window edge and pool the rest.
@@ -81,9 +89,11 @@ def _pool_windows(config, img_container, raw_windowed):
     boxes, scores = torch.cat(boxes), torch.cat(scores)
     labels = torch.cat(labels) if labels else None
     if labels is not None and getattr(config, 'POSTPROCESSING_CLASSAWARE_NMS', False):
-        #rings (class 1) are one arc over all windows; in mirror mode peaks cut at the seam are joined as well
+        #rings (class 1) are one arc over all windows and over regions without data (missing wedge);
+        #in mirror mode peaks cut at the seam are joined as well
         seam_y = geometry.window_rows if geometry.window_mode == 'mirror' else None
-        boxes, scores, labels = merge_window_boxes(boxes, scores, labels, win_ids, seam_y=seam_y)
+        boxes, scores, labels = merge_window_boxes(boxes, scores, labels, win_ids, seam_y=seam_y,
+                                                   data_mask=_data_mask(img_container, geometry))
     return boxes, scores, labels
 
 

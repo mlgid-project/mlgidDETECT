@@ -68,13 +68,36 @@ def filter_boxes(config, img_container):
 
 
 
-def merge_window_boxes(boxes, scores, labels, win_ids, ring_label=1, x_iou=0.5, y_tol=3.0, seam_y=None):
+def _rows_in_gap(data_mask, box_low, box_high):
+    """(rows without data, rows with data) of the polar canvas between two boxes, at their radial position."""
+    if data_mask is None:
+        return 0, 0
+    rows, cols = data_mask.shape
+    #label convention of the boxes: a 90 degree window of 512 label rows is sampled by 512 rows, 0 ... 511
+    to_row = 511. / 512.
+    col = int(round((box_low[0] + box_low[2] + box_high[0] + box_high[2]) / 4))
+    first = max(int(np.ceil(box_low[3] * to_row)), 0)
+    last = min(int(np.floor(box_high[1] * to_row)), rows - 1)
+    if last < first:
+        return 0, 0
+    part = data_mask[first:last + 1, min(max(col, 0), cols - 1)]
+    return int((~part).sum()), int(part.sum())
+
+
+def merge_window_boxes(boxes, scores, labels, win_ids, ring_label=1, x_iou=0.5, y_tol=3.0, seam_y=None,
+                       data_mask=None, x_tol=3.0, edge_tol=10):
     """Join detections of the same object that were found in different 90 degree windows.
 
     A ring seen in several windows is one box per window (e.g. 0-90 and 45-135 degrees); they are merged
     into one box covering the whole arc (union in y, score-weighted mean in x, max score). Boxes are only
-    merged if they come from different windows, have the same class, nearly the same radial extent
-    (x-IoU >= x_iou) and touch/overlap in angle (gap <= y_tol rows).
+    merged if they have the same class and the same radial position, and touch/overlap in angle
+    (gap <= y_tol rows). The radial position of two ring boxes is the same if their x-IoU is >= x_iou,
+    or their centres are <= x_tol pixels apart at a similar width: ring boxes are only a few pixels wide,
+    so the x-IoU alone changes a lot with a shift of one pixel.
+
+    data_mask: (canvas_rows, cols), True where the polar canvas has data. A ring is also joined across a
+    region without data (the missing wedge around q_z, which widens with q, or the image border) if
+    both pieces reach that region up to edge_tol rows. This also applies to two boxes of one window.
 
     seam_y (mirror mode): additionally merge boxes of any class that end at the seam between the two
     windows (the model only ever saw such peaks cut at the image edge).
@@ -87,29 +110,50 @@ def merge_window_boxes(boxes, scores, labels, win_ids, ring_label=1, x_iou=0.5, 
     lab = labels.numpy()
     wid = np.asarray(win_ids)
 
+    candidates = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            if lab[i] != lab[j]:
+                continue
+            ring = lab[i] == ring_label
+            ix = min(b[i, 2], b[j, 2]) - max(b[i, 0], b[j, 0])
+            ux = max(b[i, 2], b[j, 2]) - min(b[i, 0], b[j, 0])
+            distance = abs(b[i, 0] + b[i, 2] - b[j, 0] - b[j, 2]) / 2
+            widths = sorted((b[i, 2] - b[i, 0], b[j, 2] - b[j, 0]))
+            same_radius = ix > 0 and ix / ux >= x_iou
+            if ring and distance <= x_tol and widths[0] >= 0.5 * widths[1]:
+                same_radius = True
+            if not same_radius:
+                continue
+            low, high = (i, j) if b[i, 1] <= b[j, 1] else (j, i)
+            missing, present = _rows_in_gap(data_mask, b[low], b[high]) if ring else (0, 0)
+            across_missing_data = missing > 0 and present <= edge_tol
+            if wid[i] == wid[j] and not across_missing_data:
+                continue
+            gap = max(b[i, 1], b[j, 1]) - min(b[i, 3], b[j, 3])
+            touches_seam = (seam_y is not None and
+                            min(abs(b[i, 3] - seam_y), abs(b[i, 1] - seam_y)) <= y_tol and
+                            min(abs(b[j, 3] - seam_y), abs(b[j, 1] - seam_y)) <= y_tol)
+            if across_missing_data or (gap <= y_tol and (ring or touches_seam)):
+                candidates.append((distance, i, j))
+
     parent = list(range(n))
+    members = [[i] for i in range(n)]
     def find(i):
         while parent[i] != i:
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            if wid[i] == wid[j] or lab[i] != lab[j]:
-                continue
-            ix = min(b[i, 2], b[j, 2]) - max(b[i, 0], b[j, 0])
-            ux = max(b[i, 2], b[j, 2]) - min(b[i, 0], b[j, 0])
-            if ix <= 0 or ix / ux < x_iou:
-                continue
-            gap = max(b[i, 1], b[j, 1]) - min(b[i, 3], b[j, 3])
-            if gap > y_tol:
-                continue
-            touches_seam = (seam_y is not None and
-                            min(abs(b[i, 3] - seam_y), abs(b[i, 1] - seam_y)) <= y_tol and
-                            min(abs(b[j, 3] - seam_y), abs(b[j, 1] - seam_y)) <= y_tol)
-            if lab[i] == ring_label or touches_seam:
-                parent[find(i)] = find(j)
+    #closest pairs first. Two boxes of one window that lie side by side are two different rings (they survived the
+    #NMS of their window), so a group never takes both: otherwise close rings would be chained into one
+    for _, i, j in sorted(candidates):
+        first, second = find(i), find(j)
+        if first == second or any(wid[p] == wid[q] and min(b[p, 3], b[q, 3]) > max(b[p, 1], b[q, 1])
+                                  for p in members[first] for q in members[second]):
+            continue
+        parent[first] = second
+        members[second] += members[first]
 
     groups = {}
     for i in range(n):

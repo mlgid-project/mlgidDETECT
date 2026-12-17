@@ -101,7 +101,10 @@ How it works: the models see a fixed 512×1024 polar window (90° × r = 0…q_m
 is never changed. The polar grid is centred on the true q = 0 (possibly outside the image; missing regions are
 zero) and has a fixed angular scale. Images spanning more than 90° are cut into 90° windows
 (`PREPROCESSING.WINDOW_MODE`, default `sliding` = 50 % overlap), each window is contrast-corrected and run on its
-own, and the boxes are merged in one coordinate system (rings found in several windows are joined into one arc).
+own, and the boxes are merged in one coordinate system. Rings found in several windows are joined into one arc, also
+across regions without data, such as the missing wedge around q_z that widens with q: the pieces on both sides are
+joined if they have the same radius and width and both reach the gap. Such a ring is reported as one box that
+includes the gap.
 Detected peaks then carry `angle` in 0–180° and a negative `q_xy` for peaks left of the q_z axis.
 All forward/inverse conversions live in `mlgiddetect/geometry.py` (`PolarGeometry`).
 

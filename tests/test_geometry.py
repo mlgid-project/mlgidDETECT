@@ -6,11 +6,13 @@
 import os
 import numpy as np
 import pytest
+import torch
 
 from mlgiddetect.configuration import Config
 from mlgiddetect.geometry import PolarGeometry, stitch_windows
 from mlgiddetect.preprocessing import standard_preprocessing
 from mlgiddetect.preprocessing.geometry import calc_polar_image
+from mlgiddetect.postprocessing.utils import merge_window_boxes
 from mlgiddetect.postprocessing import (boxes_polar_to_reciprocal, boxes_reciprocal_q_to_xy,
                                         polar_to_cartesian, standard_postprocessing)
 from mlgiddetect.dataloader import ImageContainer, load_img_from_disk
@@ -334,7 +336,52 @@ def test_pipeline_roi_runs_only_the_needed_window_and_decodes_it_correctly():
 
     # same peaks as the full run (this guards the row offset of a single non-zero window)
     fa, fr = np.asarray(full.angle), np.asarray(full.radius)
-    inside = (fa >= roi_angle[0]) & (fa <= roi_angle[1])
+    #by arc, not by centre: a ring joined across the missing wedge is centred near 90 degrees
+    half = np.abs(np.asarray(full.angle_width)) / 2
+    inside = np.minimum(fa + half, roi_angle[1]) - np.maximum(fa - half, roi_angle[0]) > 10
     radius = np.asarray(out.radius)
     matched = sum(np.any(np.abs(radius - ri) < 0.03) for ri in fr[inside])
     assert inside.sum() > 0 and matched >= 0.7 * inside.sum()
+
+
+def _join(boxes, windows, labels=None, gap_without_data=None):
+    """merge_window_boxes on xyxy boxes; gap_without_data: rows of a 0-180 degree canvas without data"""
+    mask = np.ones((1023, 1024), bool)
+    if gap_without_data is not None:
+        mask[slice(*gap_without_data)] = False
+    n = len(boxes)
+    out, _, _ = merge_window_boxes(torch.tensor(boxes, dtype=torch.float32), torch.linspace(0.9, 0.5, n),
+                                   torch.tensor(labels or [1] * n), windows, data_mask=mask)
+    return sorted([round(float(v)) for v in box] for box in out)
+
+
+def test_ring_pieces_are_joined_despite_a_small_radial_offset():
+    #x-IoU 0.43: below the 0.5 that was needed before, centres 1.6 pixels apart
+    assert _join([[100, 50, 104, 450], [101.6, 260, 105.6, 450]], [0, 1]) == [[101, 50, 105, 450]]
+    #two different rings next to each other stay apart
+    assert len(_join([[100, 50, 104, 450], [106, 260, 110, 450]], [0, 1])) == 2
+
+
+@pytest.mark.parametrize('windows', [[0, 2], [1, 1]])
+def test_ring_is_joined_across_the_missing_wedge(windows):
+    """also when one window saw both sides of the wedge"""
+    boxes = [[100, 10, 104, 455], [101, 575, 105, 1000]]
+    assert _join(boxes, windows, gap_without_data=(456, 574)) == [[100, 10, 104, 1000]]
+
+
+def test_ring_is_not_joined_across_a_gap_that_has_data():
+    boxes = [[100, 10, 104, 455], [101, 575, 105, 1000]]
+    assert len(_join(boxes, [0, 2])) == 2
+    #the pieces stop far before the wedge: the ring ends there, the wedge does not explain the gap
+    assert len(_join([[100, 10, 104, 300], boxes[1]], [0, 2], gap_without_data=(456, 574))) == 2
+
+
+def test_segments_are_not_joined_across_the_missing_wedge():
+    boxes = [[100, 400, 104, 455], [100, 575, 104, 640]]
+    assert len(_join(boxes, [0, 2], labels=[0, 0], gap_without_data=(456, 574))) == 2
+
+
+def test_close_rings_are_not_chained_into_one():
+    #window 0 sees two rings 4 pixels apart, window 1 one box between them
+    boxes = [[100, 50, 103, 450], [104, 50, 107, 450], [102, 260, 105, 450]]
+    assert len(_join(boxes, [0, 0, 1])) == 2
