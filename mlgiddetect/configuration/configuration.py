@@ -4,6 +4,10 @@ import logging
 import yaml
 import cv2
 
+#settings that have no default in Config but are valid in a config file
+OTHER_SETTINGS = {'PREPROCESSING_SPLIT', 'EVAL_EPOCH', 'EVAL_OUTPUT_FOLDER'}
+
+
 class Config:
     def __init__(self, config_file = None, args = None):
         self.init_default()
@@ -115,11 +119,19 @@ class Config:
             sys.exit()
 
         # Set attributes dynamically
+        unknown = []
         for section, settings in config.items():
             if not settings:  #section without active entries (e.g. only commented-out examples)
                 continue
             for key, value in settings.items():
-                setattr(self, f"{section}_{key}", value)
+                name = f"{section}_{key}"
+                if not hasattr(self, name) and name not in OTHER_SETTINGS:
+                    unknown.append(name)
+                setattr(self, name, value)
+        if unknown:
+            #settings of earlier versions that were removed, and typos: nothing reads them, so they do no harm
+            logging.warning("Unknown settings in %s, ignored: %s. They do not exist (any more) in this version.",
+                            self.config_file, ', '.join(f"{name.split('_')[0]}.{name.split('_', 1)[1]}" for name in unknown))
 
 
     def load_args(self, args):

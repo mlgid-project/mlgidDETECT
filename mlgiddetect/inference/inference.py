@@ -188,6 +188,24 @@ MODEL_KEYWORDS = {'base_newbox': 'base_newbox', 'flagship_oldbox': 'flagship_old
                   'flagship_newbox': 'flagship_newbox', 'faster_rcnn': 'frcnn', 'frcnn': 'frcnn', 'dino': 'dino'}
 
 
+#model names of earlier releases (0.2.x) that no longer exist, and what is used instead. Configs written for those
+#releases (for example the mlgidBASE examples) keep running, with a warning. Remove this in the release after 0.3.
+REMOVED_MODELS = {'ssl_pretrain': 'base_newbox', 'dino_old': 'base'}
+_warned_removed = set()
+
+
+def _current_name(value):
+    """The model name to use for a value of ONNX_BASE / ONNX_ENSEMBLE: a removed model name is replaced."""
+    if isinstance(value, str) and value in REMOVED_MODELS:
+        if value not in _warned_removed:
+            _warned_removed.add(value)
+            logging.warning("The model '%s' no longer exists, using '%s' instead. Change MODEL.ONNX_BASE / "
+                            "ONNX_ENSEMBLE in your settings: the name will not be accepted in the next version.",
+                            value, REMOVED_MODELS[value])
+        return REMOVED_MODELS[value]
+    return value
+
+
 def _model_type(session):
     """'dino' or 'faster_rcnn', from what the loaded model returns."""
     return 'dino' if 'pred_logits' in [output.name for output in session.get_outputs()] else 'faster_rcnn'
@@ -200,6 +218,7 @@ def _resolve_onnx(config, value):
     a model keyword   -> that downloadable model (MODEL_KEYWORDS), cached as <name>.onnx
     anything else     -> treated as a path to an .onnx file.
     """
+    value = _current_name(value)
     if not value or value == 'base':       #an empty value, e.g. from a form field, is the default
         return path_utils.get_model_path(config)
     if value in MODEL_KEYWORDS:
@@ -208,7 +227,7 @@ def _resolve_onnx(config, value):
 
 
 def _base_model_path(config):
-    base = config.MODEL_ONNX_BASE
+    base = _current_name(config.MODEL_ONNX_BASE)
     if config.MODEL_TYPE == 'faster_rcnn' and base in MODEL_KEYWORDS and MODEL_KEYWORDS[base] != 'frcnn':
         logging.warning('MODEL.TYPE is faster_rcnn, ignoring MODEL.ONNX_BASE: %s.', base)
         base = 'base'

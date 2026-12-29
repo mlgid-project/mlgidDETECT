@@ -40,10 +40,10 @@ ROI:                            #detection region: only this region is analysed 
   #Q_RANGE: [1.0, 2.6]          #[min, max] radial |q| = sqrt(q_xy^2 + q_z^2) in 1/A; use null for an open end, e.g. [1.0, null]
 
 INPUT:
-  DATASET: '/home/nicolerch/Documents/mlgid/mlgidDETECT_personal/inputs/organic_labeled.h5'  #pygid NeXus labeled h5
-  #IMGPATH: './inputs/w4_mapbbr32.tif'  #image file in reciprocal coordinates
-  LABELED: True                 #labeled eval -> main.py routes to eval_on_dataset (prints AP)
+  #DATASET: './inputs/my_dataset.h5'   #pygid NeXus h5 file: detected peaks are added to it
+  IMGPATH: './inputs/w4_mapbbr32.tif'  #image file in reciprocal coordinates (the example image of this repository)
+  LABELED: False                #True: DATASET is a labeled h5 -> main.py routes to eval_on_dataset (prints AP)
 
 OUTPUT:
-  IMAGEPREFIX: 'organic'        #image prefix for saving
+  IMAGEPREFIX: 'w4_mapbbr32'    #image prefix for saving
   FOLDER: './outputs'           #image output folder

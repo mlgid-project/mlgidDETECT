@@ -3,47 +3,60 @@
 
 This package is included in the [`mlgidBASE` package](https://github.com/mlgid-project/mlgidBASE) and can be used as part of the `mlgid` pipeline. 
 
-## Clone repository
-* Clone with ssh (recommended)
-```git clone git@github.com:mlgid-project/mlgidDETECT.git```
-* If it fails, use https:
-```git clone https://github.com/mlgid-project/mlgidDETECT.git```
-
-
 ## Installation
 
-Use a new environment with Python 3.11 to 3.13 (other versions install, but 3.14 has no TensorRT yet):
+Use a new environment with Python 3.11 to 3.13 (other versions from 3.9 on install, but 3.14 has no TensorRT yet):
 
 ```
 conda create -n mlgiddetect python=3.12 pip
 conda activate mlgiddetect
-cd mlgidDETECT
 ```
 
 Then pick **one** of the two:
 
-**GPU (NVIDIA)**: installs everything, including the CUDA libraries, CuPy and TensorRT. Only the NVIDIA driver
-has to be present on the machine. Downloads several GB. Tested on Linux x86_64 with Python 3.12.
+**GPU (NVIDIA)**: installs everything, including the CUDA libraries, CuPy and TensorRT. Only a recent NVIDIA driver
+(with CUDA 12 support) has to be present on the machine. Downloads several GB. Tested on Linux x86_64 with Python 3.12.
 
 ```
-pip install -e ".[gpu]"
+pip install "mlgiddetect[gpu]"
 ```
 
-**CPU**:
+**CPU**: first the CPU build of PyTorch, which saves a download of several GB of CUDA libraries, then the package:
 
 ```
-pip install -e .
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install mlgiddetect
 ```
 
-On a machine without a GPU you can save a large download by installing the CPU build of PyTorch first:
-`pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`
+The package depends on the GPU build of ONNX Runtime (`onnxruntime-gpu`), which also runs on the CPU. On a machine
+without a GPU you can replace it with the smaller CPU build. Never keep both, they share one Python module:
+
+```
+pip uninstall -y onnxruntime-gpu
+pip install onnxruntime
+```
 
 Notes:
-* Plain `pip install -e .` on a GPU machine installs a PyTorch with CUDA 13, which the pinned ONNX Runtime cannot
-  use: a warning is logged and the model runs on the CPU. Use `.[gpu]` there.
+* `pip install mlgiddetect` is also what installs it as part of [`mlgidBASE`](https://github.com/mlgid-project/mlgidBASE).
+  On a GPU machine, run `pip install "mlgiddetect[gpu]"` in that environment as well.
+* Plain `pip install mlgiddetect` on a GPU machine installs a PyTorch with CUDA 13, which the pinned ONNX Runtime
+  cannot use: a warning is logged and the model runs on the CPU. Use `[gpu]` there.
+* The ONNX Runtime GPU build is pinned per Python version: `onnxruntime-gpu==1.26.0` on Python 3.11+, `1.23.2` on
+  3.10 and `1.19.2` on 3.9 (the last releases with wheels for those Pythons). All three are CUDA 12 builds; newer
+  wheels (1.27+) need the CUDA 13 runtime, which breaks environments without it. With the GPU build installed and
+  CUDA available, the GPU is used automatically.
 * If `import cv2` fails with a missing `libGL` (servers without a desktop), run
   `pip uninstall -y opencv-python && pip install opencv-python-headless`.
-* The package is also on PyPI: `pip install mlgiddetect`.
+
+### From a clone
+
+To change the code, or to run `python main.py` with the config files of the repository:
+
+```
+git clone git@github.com:mlgid-project/mlgidDETECT.git      # or https://github.com/mlgid-project/mlgidDETECT.git
+cd mlgidDETECT
+pip install -e ".[gpu]"                                    # GPU, or: pip install -e .   (CPU)
+```
 
 ### Optional: preprocessing on the GPU
 
@@ -165,6 +178,19 @@ MODEL:
   0.704 / 0.782. An ensemble costs the time of both models.
 - A model kept in two files (`.onnx` and `.onnx.data`) needs both in the same folder, under their original names.
 
+### Upgrading from 0.2.x
+
+Config files and programs written for 0.2.x keep running. What changed:
+
+- The models `ssl_pretrain` and `dino_old` no longer exist. A config that names one still runs: `ssl_pretrain` is
+  replaced by `base_newbox` and `dino_old` by `base`, and a warning says so. **This replacement is removed in the next
+  version**, so change `ONNX_BASE` / `ONNX_ENSEMBLE` in your settings now.
+- A setting that does not exist (any more) is ignored, with one warning that lists it, e.g. `POSTPROCESSING.TTA`
+  or `PREPROCESSING.LINEAR_CONTRAST`. Typos in setting names show up the same way.
+- `Inference(config)` now uses `MODEL.ONNX_BASE`, and with `MODEL.ENSEMBLE_ENABLED` both `ONNX_BASE` and
+  `ONNX_ENSEMBLE`. Before, it always loaded the default model, so programs that build on it (such as mlgidBASE) ran
+  one model even with the ensemble switched on. An ensemble costs the time of both models.
+
 ### Keeping models loaded between runs
 
 Loading a model takes a few seconds, on every run. A model cache keeps models loaded in a background process:
@@ -198,27 +224,6 @@ model = Inference(Config('dino.yaml'))   # immediate if the cache holds the mode
 Use [mlgidDETECT_tutorial.ipynb](https://github.com/mlgid-project/mlgidDETECT/blob/main/mlgidDETECT_tutorial.ipynb) to get started.
 
 
-### GPU support
-The pip package depends on the GPU build of ONNX Runtime, pinned per
-Python version: `onnxruntime-gpu==1.26.0` on Python 3.11+, `1.23.2` on
-3.10 and `1.19.2` on 3.9 (the last releases with wheels for those
-Pythons). All three are CUDA 12 builds (the same CUDA generation the
-conda GPU environment ships); newer `onnxruntime-gpu` wheels (1.27+)
-require the CUDA 13 runtime and load it at import time, which breaks
-environments without it. If the GPU build is installed and CUDA is
-available, it is automatically used for inference.
-
-For CPU-only machines, replace it with the CPU build (never install
-both at the same time, they share the same `onnxruntime` module and
-overwrite each other):
-
-```
-pip uninstall -y onnxruntime-gpu
-pip install onnxruntime
-```
-
-To use CUDA for preprocessing, use the install instructions for GPU support.
-
 ### Faster inference (NVIDIA)
 
 Two independent settings, both off by default:
@@ -229,7 +234,7 @@ MODEL:
   SKIP_BLOCKS: True     # dino models only: skip backbone blocks, changes the detections
 ```
 
-Time per model call on an RTX 5070 with the `.[gpu]` installation, and AP on two labelled test sets (organic,
+Time per model call on an RTX 5070 with the `[gpu]` installation, and AP on two labelled test sets (organic,
 41 images):
 
 | model | ONNX Runtime | TensorRT | TensorRT + SKIP_BLOCKS | AP | AP with SKIP_BLOCKS |
@@ -249,7 +254,7 @@ chosen on these test sets, so check the setting on your own data.
 With faster_rcnn, only the backbone and the region proposal convolutions run in TensorRT. The rest works on tensor
 sizes that depend on the detections and stays in ONNX Runtime.
 
-`TENSORRT` needs the GPU installation above.
+`TENSORRT` needs the GPU installation (`mlgiddetect[gpu]`) above.
 
 - With `TENSORRT`, the first start compiles an engine for each model, which takes about a minute. It is cached in
   `~/.local/share/mlgiddetect/trt_cache` (about 0.1 to 1.7 GB per model and setting) and rebuilt when the model file,

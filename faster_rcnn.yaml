@@ -13,8 +13,6 @@ PREPROCESSING:
   CUDA: False                    #use CUDA for preprocessing if available
   FLIPHORIZONTAL: False         #flip the image horizontally for preprocessing
   QUAZIPOLAR: False             #use quazipolar transformation for preprocessing 
-  LINEAR_CONTRAST: True         #use linear contrast correction for preprocessing
-  NO_CONTRASTCORRECTION: False  #do not perform any contrast correction for preprocessing
   POLAR_SHAPE: [512,1024]       #model input size
   POLAR_CONVERSION: True        #use to perform polar conversion 
   WINDOW_MODE: 'sliding'        #images spanning >90 degrees are run in 90-degree windows: 'sliding' (50% overlap, default) or 'mirror'
@@ -31,10 +29,10 @@ ROI:                            #detection region: only this region is analysed 
   #Q_RANGE: [1.0, 2.6]          #[min, max] radial |q| = sqrt(q_xy^2 + q_z^2) in 1/A; use null for an open end, e.g. [1.0, null]
 
 INPUT:
-  DATASET: '/home/testuser/mlgidDETECT/inputs/test.h5'  #pygid NeXus h5 file
-  #IMGPATH: './inputs/w4_mapbbr32.tif'  #image file in reciprocal coordinates
-  LABELED: False                #option to use labeled data for evaluation
+  #DATASET: './inputs/my_dataset.h5'   #pygid NeXus h5 file: detected peaks are added to it
+  IMGPATH: './inputs/w4_mapbbr32.tif'  #image file in reciprocal coordinates (the example image of this repository)
+  LABELED: False                #True: DATASET is a labeled h5 -> main.py routes to eval_on_dataset (prints AP)
 
 OUTPUT:
-  IMAGEPREFIX: 'w4_mapbbr32'    #image prefix for saving 
-  FOLDER: './outputs'           #image output folder 
+  IMAGEPREFIX: 'w4_mapbbr32'    #image prefix for saving
+  FOLDER: './outputs'           #image output folder

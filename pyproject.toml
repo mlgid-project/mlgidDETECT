@@ -1,9 +1,9 @@
 [project]
 name = "mlgiddetect"
-version = "0.2.8"
+version = "0.3.0"
 description = "Inference package for GIWAXS peak detection."
 authors = [{ name = "Constantin Völter", email = "constantin.voelter@gmail.com" }, { name = "Nico Lerch", email = "nico.lerch@uni-tuebingen.de" }]
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.9"
 readme = "README.md"
 
@@ -53,5 +53,5 @@ mlgiddetect = "mlgiddetect.main:main"
 mlgiddetect-cache = "mlgiddetect.model_cache:main"
 
 [build-system]
-requires = ["setuptools>=65", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
